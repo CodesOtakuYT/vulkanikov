@@ -1,0 +1,8 @@
+[package]
+name = "vulkanikov"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1.0.105"
+ash = "0.38.0"
