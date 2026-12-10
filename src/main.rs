@@ -1,5 +1,13 @@
+#![allow(unused)]
+#![deny(unused_must_use)]
+
 use anyhow::{Context, Result};
 use ash::vk;
+use gpu_allocator::{
+    AllocationSizes, AllocatorDebugSettings, MemoryLocation,
+    vulkan::{Allocation, AllocationCreateDesc, AllocationScheme, Allocator, AllocatorCreateDesc},
+};
+use slotmap::{SlotMap, new_key_type};
 
 struct Gpu {
     queue: vk::Queue,
@@ -54,7 +62,117 @@ impl Gpu {
     }
 }
 
+impl Drop for Gpu {
+    fn drop(&mut self) {
+        unsafe {
+            _ = self.device.device_wait_idle();
+            self.device.destroy_device(None);
+            self.instance.destroy_instance(None);
+        }
+    }
+}
+
+new_key_type! {
+    struct BufferId;
+}
+
+struct Buffer {
+    handle: vk::Buffer,
+    allocation: Option<Allocation>,
+}
+
+struct ResourceManager {
+    buffers: SlotMap<BufferId, Buffer>,
+    allocator: Allocator,
+    gpu: Gpu,
+}
+
+impl ResourceManager {
+    fn new(gpu: Gpu) -> Result<ResourceManager> {
+        let allocator = Allocator::new(&AllocatorCreateDesc {
+            instance: gpu.instance.clone(),
+            device: gpu.device.clone(),
+            physical_device: gpu.physical_device,
+            debug_settings: AllocatorDebugSettings::default(),
+            buffer_device_address: false,
+            allocation_sizes: AllocationSizes::default(),
+        })?;
+        let buffers = SlotMap::default();
+        Ok(Self {
+            buffers,
+            allocator,
+            gpu,
+        })
+    }
+
+    fn create_buffer(
+        &mut self,
+        name: impl AsRef<str>,
+        size: u64,
+        usage: vk::BufferUsageFlags,
+        location: MemoryLocation,
+    ) -> Result<BufferId> {
+        unsafe {
+            let buffer = self.gpu.device.create_buffer(
+                &vk::BufferCreateInfo::default().size(size).usage(usage),
+                None,
+            )?;
+
+            let allocation = self.allocator.allocate(&AllocationCreateDesc {
+                name: name.as_ref(),
+                requirements: self.gpu.device.get_buffer_memory_requirements(buffer),
+                location,
+                linear: true,
+                allocation_scheme: AllocationScheme::GpuAllocatorManaged,
+            })?;
+
+            Ok(self.buffers.insert(Buffer {
+                handle: buffer,
+                allocation: Some(allocation),
+            }))
+        }
+    }
+
+    fn destroy_buffer(&mut self, id: BufferId) -> Result<()> {
+        if let Some(buffer) = self.buffers.get_mut(id) {
+            if let Some(allocation) = buffer.allocation.take() {
+                self.allocator.free(allocation)?
+            }
+            unsafe { self.gpu.device.destroy_buffer(buffer.handle, None) };
+        }
+        Ok(())
+    }
+}
+
+impl Drop for ResourceManager {
+    fn drop(&mut self) {
+        for (_id, mut buffer) in self.buffers.drain() {
+            if let Some(allocation) = buffer.allocation.take() {
+                _ = self.allocator.free(allocation);
+            }
+            unsafe { self.gpu.device.destroy_buffer(buffer.handle, None) };
+        }
+    }
+}
+
 fn main() -> Result<()> {
     let gpu = Gpu::new()?;
+
+    let mut resource_manager = ResourceManager::new(gpu)?;
+
+    let vertex_buffer = resource_manager.create_buffer(
+        "vertex buffer",
+        1024,
+        vk::BufferUsageFlags::VERTEX_BUFFER,
+        MemoryLocation::GpuOnly,
+    )?;
+
+    let index_buffer = resource_manager.create_buffer(
+        "vertex buffer",
+        1024,
+        vk::BufferUsageFlags::VERTEX_BUFFER,
+        MemoryLocation::GpuOnly,
+    )?;
+
     Ok(())
 }

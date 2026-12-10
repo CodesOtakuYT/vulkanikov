@@ -6,3 +6,5 @@ edition = "2024"
 [dependencies]
 anyhow = "1.0.105"
 ash = "0.38.0"
+gpu-allocator = { version = "0.28.0", default-features = false, features = ["std", "vulkan"] }
+slotmap = "1.1.1"
