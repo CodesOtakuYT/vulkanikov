@@ -126,6 +126,10 @@ impl ResourceManager {
                 allocation_scheme: AllocationScheme::GpuAllocatorManaged,
             })?;
 
+            self.gpu
+                .device
+                .bind_buffer_memory(buffer, allocation.memory(), allocation.offset())?;
+
             Ok(self.buffers.insert(Buffer {
                 handle: buffer,
                 allocation: Some(allocation),
@@ -134,7 +138,7 @@ impl ResourceManager {
     }
 
     fn destroy_buffer(&mut self, id: BufferId) -> Result<()> {
-        if let Some(buffer) = self.buffers.get_mut(id) {
+        if let Some(mut buffer) = self.buffers.remove(id) {
             if let Some(allocation) = buffer.allocation.take() {
                 self.allocator.free(allocation)?
             }
@@ -168,9 +172,9 @@ fn main() -> Result<()> {
     )?;
 
     let index_buffer = resource_manager.create_buffer(
-        "vertex buffer",
+        "index buffer",
         1024,
-        vk::BufferUsageFlags::VERTEX_BUFFER,
+        vk::BufferUsageFlags::INDEX_BUFFER,
         MemoryLocation::GpuOnly,
     )?;
 
