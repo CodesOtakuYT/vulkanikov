@@ -78,17 +78,17 @@ new_key_type! {
 
 struct Buffer {
     handle: vk::Buffer,
-    allocation: Option<Allocation>,
+    allocation: Allocation,
 }
 
 struct ResourceManager {
     buffers: SlotMap<BufferId, Buffer>,
     allocator: Allocator,
-    gpu: Gpu,
+    device: ash::Device,
 }
 
 impl ResourceManager {
-    fn new(gpu: Gpu) -> Result<ResourceManager> {
+    fn new(gpu: &Gpu) -> Result<ResourceManager> {
         let allocator = Allocator::new(&AllocatorCreateDesc {
             instance: gpu.instance.clone(),
             device: gpu.device.clone(),
@@ -101,48 +101,66 @@ impl ResourceManager {
         Ok(Self {
             buffers,
             allocator,
-            gpu,
+            device: gpu.device.clone(),
         })
     }
 
     fn create_buffer(
         &mut self,
-        name: impl AsRef<str>,
+        name: &str,
         size: u64,
         usage: vk::BufferUsageFlags,
         location: MemoryLocation,
-    ) -> Result<BufferId> {
+    ) -> Result<Buffer> {
         unsafe {
-            let buffer = self.gpu.device.create_buffer(
+            let buffer = self.device.create_buffer(
                 &vk::BufferCreateInfo::default().size(size).usage(usage),
                 None,
             )?;
 
             let allocation = self.allocator.allocate(&AllocationCreateDesc {
-                name: name.as_ref(),
-                requirements: self.gpu.device.get_buffer_memory_requirements(buffer),
+                name: name,
+                requirements: self.device.get_buffer_memory_requirements(buffer),
                 location,
                 linear: true,
                 allocation_scheme: AllocationScheme::GpuAllocatorManaged,
             })?;
 
-            self.gpu
-                .device
+            self.device
                 .bind_buffer_memory(buffer, allocation.memory(), allocation.offset())?;
 
-            Ok(self.buffers.insert(Buffer {
+            Ok(Buffer {
                 handle: buffer,
-                allocation: Some(allocation),
-            }))
+                allocation,
+            })
         }
     }
 
-    fn destroy_buffer(&mut self, id: BufferId) -> Result<()> {
-        if let Some(mut buffer) = self.buffers.remove(id) {
-            if let Some(allocation) = buffer.allocation.take() {
-                self.allocator.free(allocation)?
-            }
-            unsafe { self.gpu.device.destroy_buffer(buffer.handle, None) };
+    fn add_buffer(
+        &mut self,
+        name: &str,
+        size: u64,
+        usage: vk::BufferUsageFlags,
+        location: MemoryLocation,
+    ) -> Result<BufferId> {
+        let buffer = self.create_buffer(name, size, usage, location)?;
+        Ok(self.buffers.insert(buffer))
+    }
+
+    fn destroy_buffer(
+        device: &ash::Device,
+        allocator: &mut Allocator,
+        buffer: Buffer,
+    ) -> Result<()> {
+        let Buffer { handle, allocation } = buffer;
+        allocator.free(allocation)?;
+        unsafe { device.destroy_buffer(handle, None) };
+        Ok(())
+    }
+
+    fn remove_buffer(&mut self, id: BufferId) -> Result<()> {
+        if let Some(buffer) = self.buffers.remove(id) {
+            Self::destroy_buffer(&self.device, &mut self.allocator, buffer)?;
         }
         Ok(())
     }
@@ -151,10 +169,172 @@ impl ResourceManager {
 impl Drop for ResourceManager {
     fn drop(&mut self) {
         for (_id, mut buffer) in self.buffers.drain() {
-            if let Some(allocation) = buffer.allocation.take() {
-                _ = self.allocator.free(allocation);
-            }
-            unsafe { self.gpu.device.destroy_buffer(buffer.handle, None) };
+            _ = Self::destroy_buffer(&self.device, &mut self.allocator, buffer);
+        }
+    }
+}
+
+struct PendingUpload<'data> {
+    buffer: vk::Buffer,
+    data: &'data [u8],
+}
+
+struct Uploader<'data> {
+    pending: Vec<PendingUpload<'data>>,
+}
+
+impl<'data> Uploader<'data> {
+    fn new() -> Self {
+        Self {
+            pending: Vec::new(),
+        }
+    }
+
+    fn add<T: bytemuck::Pod>(
+        &mut self,
+        resource_manager: &mut ResourceManager,
+        name: &str,
+        data: &'data [T],
+        usage: vk::BufferUsageFlags,
+    ) -> Result<BufferId> {
+        let buffer = resource_manager.create_buffer(
+            name,
+            std::mem::size_of_val(data) as u64,
+            usage | vk::BufferUsageFlags::TRANSFER_DST,
+            MemoryLocation::GpuOnly,
+        )?;
+
+        self.pending.push(PendingUpload {
+            buffer: buffer.handle,
+            data: bytemuck::cast_slice(data),
+        });
+
+        Ok(resource_manager.buffers.insert(buffer))
+    }
+
+    fn upload(
+        &mut self,
+        resource_manager: &mut ResourceManager,
+        executor: &Executor,
+        queue: vk::Queue,
+    ) -> Result<()> {
+        let size = self
+            .pending
+            .iter()
+            .map(|p| std::mem::size_of_val(p.data) as u64)
+            .sum();
+
+        let mut staging_buffer: Buffer = resource_manager.create_buffer(
+            "staging buffer",
+            size,
+            vk::BufferUsageFlags::TRANSFER_SRC,
+            MemoryLocation::CpuToGpu,
+        )?;
+
+        let mut mapped = staging_buffer
+            .allocation
+            .try_as_mapped_slab()
+            .context("Couldn't map allocation")?;
+
+        let mut offset = 0;
+        for pending in &self.pending {
+            let s = std::mem::size_of_val(pending.data) as u64;
+            let copy = presser::copy_from_slice_to_offset(pending.data, &mut mapped, offset)?;
+            executor.copy(
+                staging_buffer.handle,
+                pending.buffer,
+                s,
+                copy.copy_start_offset as u64,
+            );
+            offset = copy.copy_end_offset;
+        }
+
+        executor.execute(queue)?; // BLOCK UNTIL GPU IS DONE
+
+        ResourceManager::destroy_buffer(
+            &resource_manager.device,
+            &mut resource_manager.allocator,
+            staging_buffer,
+        )?;
+
+        Ok(())
+    }
+}
+
+struct Executor {
+    command_pool: vk::CommandPool,
+    command_buffer: vk::CommandBuffer,
+    device: ash::Device,
+}
+
+impl Executor {
+    fn new(gpu: &Gpu, queue_family_index: u32) -> Result<Self> {
+        unsafe {
+            let command_pool = gpu.device.create_command_pool(
+                &vk::CommandPoolCreateInfo::default()
+                    .queue_family_index(queue_family_index)
+                    .flags(
+                        vk::CommandPoolCreateFlags::TRANSIENT
+                            | vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER,
+                    ),
+                None,
+            )?;
+            let command_buffer = gpu.device.allocate_command_buffers(
+                &vk::CommandBufferAllocateInfo::default()
+                    .command_buffer_count(1)
+                    .command_pool(command_pool),
+            )?[0];
+            gpu.device.begin_command_buffer(
+                command_buffer,
+                &vk::CommandBufferBeginInfo::default()
+                    .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+            )?;
+            Ok(Self {
+                command_pool,
+                command_buffer,
+                device: gpu.device.clone(),
+            })
+        }
+    }
+
+    fn copy(&self, src: vk::Buffer, dst: vk::Buffer, size: u64, offset: u64) {
+        unsafe {
+            self.device.cmd_copy_buffer(
+                self.command_buffer,
+                src,
+                dst,
+                &[vk::BufferCopy::default().size(size).src_offset(offset)],
+            );
+        }
+    }
+
+    fn execute(&self, queue: vk::Queue) -> Result<()> {
+        unsafe {
+            self.device.end_command_buffer(self.command_buffer)?;
+            self.device.queue_submit(
+                queue,
+                &[vk::SubmitInfo::default().command_buffers(&[self.command_buffer])],
+                vk::Fence::null(),
+            )?;
+            self.device.queue_wait_idle(queue)?;
+            self.device.reset_command_buffer(
+                self.command_buffer,
+                vk::CommandBufferResetFlags::default(),
+            )?;
+            self.device.begin_command_buffer(
+                self.command_buffer,
+                &vk::CommandBufferBeginInfo::default()
+                    .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+            )?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Executor {
+    fn drop(&mut self) {
+        unsafe {
+            self.device.destroy_command_pool(self.command_pool, None);
         }
     }
 }
@@ -162,21 +342,23 @@ impl Drop for ResourceManager {
 fn main() -> Result<()> {
     let gpu = Gpu::new()?;
 
-    let mut resource_manager = ResourceManager::new(gpu)?;
+    let mut resource_manager = ResourceManager::new(&gpu)?;
+    let mut uploader = Uploader::new();
+    let executor = Executor::new(&gpu, gpu.queue_family_index)?;
 
-    let vertex_buffer = resource_manager.create_buffer(
-        "vertex buffer",
-        1024,
-        vk::BufferUsageFlags::VERTEX_BUFFER,
-        MemoryLocation::GpuOnly,
+    let a = uploader.add(
+        &mut resource_manager,
+        "a",
+        &[1, 2, 3],
+        vk::BufferUsageFlags::STORAGE_BUFFER,
     )?;
-
-    let index_buffer = resource_manager.create_buffer(
-        "index buffer",
-        1024,
-        vk::BufferUsageFlags::INDEX_BUFFER,
-        MemoryLocation::GpuOnly,
+    let b = uploader.add(
+        &mut resource_manager,
+        "b",
+        &[4, 5, 6],
+        vk::BufferUsageFlags::STORAGE_BUFFER,
     )?;
+    uploader.upload(&mut resource_manager, &executor, gpu.queue)?;
 
     Ok(())
 }
