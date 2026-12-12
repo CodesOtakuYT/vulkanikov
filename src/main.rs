@@ -1,6 +1,8 @@
 #![allow(unused)]
 #![deny(unused_must_use)]
 
+use std::collections::HashMap;
+
 use anyhow::{Context, Result};
 use ash::vk;
 use gpu_allocator::{
@@ -77,6 +79,7 @@ new_key_type! {
 }
 
 struct Buffer {
+    size: u64,
     handle: vk::Buffer,
     allocation: Allocation,
 }
@@ -132,6 +135,7 @@ impl ResourceManager {
             Ok(Buffer {
                 handle: buffer,
                 allocation,
+                size,
             })
         }
     }
@@ -152,9 +156,12 @@ impl ResourceManager {
         allocator: &mut Allocator,
         buffer: Buffer,
     ) -> Result<()> {
-        let Buffer { handle, allocation } = buffer;
-        allocator.free(allocation)?;
+        let Buffer {
+            handle, allocation, ..
+        } = buffer;
         unsafe { device.destroy_buffer(handle, None) };
+        allocator.free(allocation)?;
+
         Ok(())
     }
 
@@ -163,6 +170,17 @@ impl ResourceManager {
             Self::destroy_buffer(&self.device, &mut self.allocator, buffer)?;
         }
         Ok(())
+    }
+
+    fn get_buffer(&self, id: BufferId) -> Result<&Buffer> {
+        self.buffers.get(id).context("Invalid buffer ID")
+    }
+
+    fn get_buffers<'a>(
+        &self,
+        ids: impl Iterator<Item = &'a BufferId>,
+    ) -> impl Iterator<Item = Result<&Buffer>> {
+        ids.map(|id| self.get_buffer(*id))
     }
 }
 
@@ -200,7 +218,7 @@ impl<'data> Uploader<'data> {
         let buffer = resource_manager.create_buffer(
             name,
             std::mem::size_of_val(data) as u64,
-            usage | vk::BufferUsageFlags::TRANSFER_DST,
+            usage | vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::TRANSFER_SRC,
             MemoryLocation::GpuOnly,
         )?;
 
@@ -224,14 +242,14 @@ impl<'data> Uploader<'data> {
             .map(|p| std::mem::size_of_val(p.data) as u64)
             .sum();
 
-        let mut staging_buffer: Buffer = resource_manager.create_buffer(
+        let mut upload_buffer: Buffer = resource_manager.create_buffer(
             "staging buffer",
             size,
             vk::BufferUsageFlags::TRANSFER_SRC,
             MemoryLocation::CpuToGpu,
         )?;
 
-        let mut mapped = staging_buffer
+        let mut mapped = upload_buffer
             .allocation
             .try_as_mapped_slab()
             .context("Couldn't map allocation")?;
@@ -241,12 +259,30 @@ impl<'data> Uploader<'data> {
             let s = std::mem::size_of_val(pending.data) as u64;
             let copy = presser::copy_from_slice_to_offset(pending.data, &mut mapped, offset)?;
             executor.copy(
-                staging_buffer.handle,
+                upload_buffer.handle,
                 pending.buffer,
                 s,
                 copy.copy_start_offset as u64,
+                0,
             );
             offset = copy.copy_end_offset;
+        }
+
+        let is_coherent = upload_buffer
+            .allocation
+            .memory_properties()
+            .contains(vk::MemoryPropertyFlags::HOST_COHERENT);
+
+        if !is_coherent {
+            // TODO: non coherent atom size alignment
+            unsafe {
+                resource_manager.device.flush_mapped_memory_ranges(&[
+                    vk::MappedMemoryRange::default()
+                        .memory(upload_buffer.allocation.memory())
+                        .size(upload_buffer.allocation.size())
+                        .offset(upload_buffer.allocation.offset()),
+                ])?
+            };
         }
 
         executor.execute(queue)?; // BLOCK UNTIL GPU IS DONE
@@ -254,7 +290,7 @@ impl<'data> Uploader<'data> {
         ResourceManager::destroy_buffer(
             &resource_manager.device,
             &mut resource_manager.allocator,
-            staging_buffer,
+            upload_buffer,
         )?;
 
         Ok(())
@@ -297,13 +333,16 @@ impl Executor {
         }
     }
 
-    fn copy(&self, src: vk::Buffer, dst: vk::Buffer, size: u64, offset: u64) {
+    fn copy(&self, src: vk::Buffer, dst: vk::Buffer, size: u64, src_offset: u64, dst_offset: u64) {
         unsafe {
             self.device.cmd_copy_buffer(
                 self.command_buffer,
                 src,
                 dst,
-                &[vk::BufferCopy::default().size(size).src_offset(offset)],
+                &[vk::BufferCopy::default()
+                    .size(size)
+                    .src_offset(src_offset)
+                    .dst_offset(dst_offset)],
             );
         }
     }
@@ -339,11 +378,101 @@ impl Drop for Executor {
     }
 }
 
+struct Downloads {
+    buffer: BufferId,
+    ranges: HashMap<BufferId, (usize, usize)>,
+}
+
+impl Downloads {
+    fn get<'a, T: bytemuck::AnyBitPattern>(
+        &self,
+        resource_manager: &'a ResourceManager,
+        id: BufferId,
+    ) -> Result<&'a [T]> {
+        let buffer = resource_manager.get_buffer(self.buffer)?;
+        let mapped = buffer
+            .allocation
+            .mapped_slice()
+            .context("Couldn't map download buffer")?;
+        let (offset, size) = *self.ranges.get(&id).context("Invalid Buffer ID")?;
+        Ok(bytemuck::cast_slice(&mapped[offset..][..size]))
+    }
+}
+
+#[derive(Default)]
+struct Downloader {
+    pending: Vec<BufferId>,
+}
+
+impl Downloader {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn add(&mut self, id: BufferId) {
+        self.pending.push(id);
+    }
+
+    fn download(
+        &mut self,
+        resource_manager: &mut ResourceManager,
+        executor: &Executor,
+        queue: vk::Queue,
+    ) -> Result<Downloads> {
+        let ids = std::mem::take(&mut self.pending);
+        let buffers = resource_manager
+            .get_buffers(ids.iter())
+            .map(|b| b.map(|b| (b.handle, b.size)))
+            .collect::<Result<Vec<(vk::Buffer, u64), _>>>()?;
+        let total_size = buffers.iter().map(|(b, s)| *s).sum();
+        let download_buffer = resource_manager.create_buffer(
+            "download buffer",
+            total_size,
+            vk::BufferUsageFlags::TRANSFER_DST,
+            MemoryLocation::GpuToCpu,
+        )?;
+
+        let mut offset = 0;
+        let mut ranges = HashMap::new();
+
+        for ((buffer, size), id) in buffers.iter().copied().zip(ids) {
+            executor.copy(buffer, download_buffer.handle, size, 0, offset);
+            ranges.insert(id, (offset as usize, size as usize));
+            offset += size;
+        }
+
+        executor.execute(queue)?;
+
+        let is_coherent = download_buffer
+            .allocation
+            .memory_properties()
+            .contains(vk::MemoryPropertyFlags::HOST_COHERENT);
+
+        if !is_coherent {
+            // TODO: non coherent atom size alignment
+            unsafe {
+                resource_manager.device.invalidate_mapped_memory_ranges(&[
+                    vk::MappedMemoryRange::default()
+                        .memory(download_buffer.allocation.memory())
+                        .size(download_buffer.allocation.size())
+                        .offset(download_buffer.allocation.offset()),
+                ])?
+            };
+        }
+
+        Ok(Downloads {
+            buffer: resource_manager.buffers.insert(download_buffer),
+            ranges,
+        })
+    }
+}
+
 fn main() -> Result<()> {
     let gpu = Gpu::new()?;
 
     let mut resource_manager = ResourceManager::new(&gpu)?;
     let mut uploader = Uploader::new();
+    let mut downloader = Downloader::new();
     let executor = Executor::new(&gpu, gpu.queue_family_index)?;
 
     let a = uploader.add(
@@ -359,6 +488,12 @@ fn main() -> Result<()> {
         vk::BufferUsageFlags::STORAGE_BUFFER,
     )?;
     uploader.upload(&mut resource_manager, &executor, gpu.queue)?;
+
+    downloader.add(a);
+    downloader.add(b);
+    let downloads = downloader.download(&mut resource_manager, &executor, gpu.queue)?;
+    dbg!(downloads.get::<i32>(&resource_manager, a)?);
+    dbg!(downloads.get::<i32>(&resource_manager, b)?);
 
     Ok(())
 }
