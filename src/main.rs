@@ -5,6 +5,8 @@ use std::collections::HashMap;
 
 use anyhow::{Context, Result};
 use ash::vk;
+use bytemuck::NoUninit;
+use glam::UVec3;
 use gpu_allocator::{
     AllocationSizes, AllocatorDebugSettings, MemoryLocation,
     vulkan::{Allocation, AllocationCreateDesc, AllocationScheme, Allocator, AllocatorCreateDesc},
@@ -40,13 +42,16 @@ impl Gpu {
 
             let queue_family_index = 0;
 
+            let mut vulkan12 =
+                vk::PhysicalDeviceVulkan12Features::default().buffer_device_address(true);
+
             let device = instance.create_device(
                 physical_device,
-                &vk::DeviceCreateInfo::default().queue_create_infos(&[
-                    vk::DeviceQueueCreateInfo::default()
+                &vk::DeviceCreateInfo::default()
+                    .queue_create_infos(&[vk::DeviceQueueCreateInfo::default()
                         .queue_family_index(queue_family_index)
-                        .queue_priorities(&[1.0]),
-                ]),
+                        .queue_priorities(&[1.0])])
+                    .push_next(&mut vulkan12),
                 None,
             )?;
 
@@ -76,16 +81,24 @@ impl Drop for Gpu {
 
 new_key_type! {
     struct BufferId;
+    struct PipelineId;
 }
 
 struct Buffer {
+    address: vk::DeviceAddress,
     size: u64,
     handle: vk::Buffer,
     allocation: Allocation,
 }
 
+struct Pipeline {
+    handle: vk::Pipeline,
+    layout: vk::PipelineLayout,
+}
+
 struct ResourceManager {
     buffers: SlotMap<BufferId, Buffer>,
+    pipelines: SlotMap<PipelineId, Pipeline>,
     allocator: Allocator,
     device: ash::Device,
 }
@@ -97,27 +110,28 @@ impl ResourceManager {
             device: gpu.device.clone(),
             physical_device: gpu.physical_device,
             debug_settings: AllocatorDebugSettings::default(),
-            buffer_device_address: false,
+            buffer_device_address: true,
             allocation_sizes: AllocationSizes::default(),
         })?;
         let buffers = SlotMap::default();
+        let pipelines = SlotMap::default();
         Ok(Self {
             buffers,
             allocator,
             device: gpu.device.clone(),
+            pipelines,
         })
     }
 
-    fn create_buffer(
-        &mut self,
-        name: &str,
-        size: u64,
-        usage: vk::BufferUsageFlags,
-        location: MemoryLocation,
-    ) -> Result<Buffer> {
+    fn create_buffer(&mut self, name: &str, size: u64, location: MemoryLocation) -> Result<Buffer> {
         unsafe {
             let buffer = self.device.create_buffer(
-                &vk::BufferCreateInfo::default().size(size).usage(usage),
+                &vk::BufferCreateInfo::default().size(size).usage(
+                    vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS
+                        | vk::BufferUsageFlags::TRANSFER_DST
+                        | vk::BufferUsageFlags::TRANSFER_SRC
+                        | vk::BufferUsageFlags::STORAGE_BUFFER,
+                ),
                 None,
             )?;
 
@@ -132,10 +146,15 @@ impl ResourceManager {
             self.device
                 .bind_buffer_memory(buffer, allocation.memory(), allocation.offset())?;
 
+            let address = self
+                .device
+                .get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buffer));
+
             Ok(Buffer {
                 handle: buffer,
                 allocation,
                 size,
+                address,
             })
         }
     }
@@ -144,11 +163,10 @@ impl ResourceManager {
         &mut self,
         name: &str,
         size: u64,
-        usage: vk::BufferUsageFlags,
         location: MemoryLocation,
-    ) -> Result<BufferId> {
-        let buffer = self.create_buffer(name, size, usage, location)?;
-        Ok(self.buffers.insert(buffer))
+    ) -> Result<(vk::DeviceAddress, BufferId)> {
+        let buffer = self.create_buffer(name, size, location)?;
+        Ok((buffer.address, self.buffers.insert(buffer)))
     }
 
     fn destroy_buffer(
@@ -182,12 +200,74 @@ impl ResourceManager {
     ) -> impl Iterator<Item = Result<&Buffer>> {
         ids.map(|id| self.get_buffer(*id))
     }
+
+    fn create_pipeline<P>(&self, bytes: &[u8]) -> Result<Pipeline> {
+        unsafe {
+            let code = ash::util::read_spv(&mut std::io::Cursor::new(bytes))?;
+
+            let module = self
+                .device
+                .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None)?;
+
+            let layout = self.device.create_pipeline_layout(
+                &vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&[
+                    vk::PushConstantRange::default()
+                        .size(std::mem::size_of::<P>() as u32)
+                        .stage_flags(vk::ShaderStageFlags::COMPUTE),
+                ]),
+                None,
+            )?;
+
+            let handle = self
+                .device
+                .create_compute_pipelines(
+                    vk::PipelineCache::null(),
+                    &[vk::ComputePipelineCreateInfo::default()
+                        .layout(layout)
+                        .stage(
+                            vk::PipelineShaderStageCreateInfo::default()
+                                .stage(vk::ShaderStageFlags::COMPUTE)
+                                .module(module)
+                                .name(c"main"),
+                        )],
+                    None,
+                )
+                .map_err(|(_, r)| r)?[0];
+
+            self.device.destroy_shader_module(module, None);
+
+            Ok(Pipeline { handle, layout })
+        }
+    }
+
+    fn add_pipeline<P>(&mut self, bytes: &[u8]) -> Result<PipelineId> {
+        Ok(self.pipelines.insert(self.create_pipeline::<P>(bytes)?))
+    }
+
+    fn remove_pipeline(&mut self, id: PipelineId) {
+        if let Some(pipeline) = self.pipelines.remove(id) {
+            unsafe {
+                self.device.destroy_pipeline(pipeline.handle, None);
+                self.device.destroy_pipeline_layout(pipeline.layout, None);
+            }
+        };
+    }
+
+    fn get_pipeline(&self, id: PipelineId) -> &Pipeline {
+        &self.pipelines[id]
+    }
 }
 
 impl Drop for ResourceManager {
     fn drop(&mut self) {
         for (_id, mut buffer) in self.buffers.drain() {
             _ = Self::destroy_buffer(&self.device, &mut self.allocator, buffer);
+        }
+        for (_id, pipeline) in self.pipelines.drain() {
+            unsafe {
+                self.device.destroy_pipeline(pipeline.handle, None);
+                self.device.destroy_pipeline_layout(pipeline.layout, None);
+            }
         }
     }
 }
@@ -213,12 +293,10 @@ impl<'data> Uploader<'data> {
         resource_manager: &mut ResourceManager,
         name: &str,
         data: &'data [T],
-        usage: vk::BufferUsageFlags,
-    ) -> Result<BufferId> {
+    ) -> Result<(vk::DeviceAddress, BufferId)> {
         let buffer = resource_manager.create_buffer(
             name,
             std::mem::size_of_val(data) as u64,
-            usage | vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::TRANSFER_SRC,
             MemoryLocation::GpuOnly,
         )?;
 
@@ -227,7 +305,7 @@ impl<'data> Uploader<'data> {
             data: bytemuck::cast_slice(data),
         });
 
-        Ok(resource_manager.buffers.insert(buffer))
+        Ok((buffer.address, resource_manager.buffers.insert(buffer)))
     }
 
     fn upload(
@@ -242,12 +320,8 @@ impl<'data> Uploader<'data> {
             .map(|p| std::mem::size_of_val(p.data) as u64)
             .sum();
 
-        let mut upload_buffer: Buffer = resource_manager.create_buffer(
-            "staging buffer",
-            size,
-            vk::BufferUsageFlags::TRANSFER_SRC,
-            MemoryLocation::CpuToGpu,
-        )?;
+        let mut upload_buffer: Buffer =
+            resource_manager.create_buffer("staging buffer", size, MemoryLocation::CpuToGpu)?;
 
         let mut mapped = upload_buffer
             .allocation
@@ -347,6 +421,35 @@ impl Executor {
         }
     }
 
+    fn dispatch<P: NoUninit>(
+        &self,
+        pipeline: &Pipeline,
+        constants: &P,
+        group_count: UVec3,
+    ) -> Result<()> {
+        unsafe {
+            self.device.cmd_bind_pipeline(
+                self.command_buffer,
+                vk::PipelineBindPoint::COMPUTE,
+                pipeline.handle,
+            );
+            self.device.cmd_push_constants(
+                self.command_buffer,
+                pipeline.layout,
+                vk::ShaderStageFlags::COMPUTE,
+                0,
+                bytemuck::bytes_of(constants),
+            );
+            self.device.cmd_dispatch(
+                self.command_buffer,
+                group_count.x,
+                group_count.y,
+                group_count.z,
+            );
+        }
+        Ok(())
+    }
+
     fn execute(&self, queue: vk::Queue) -> Result<()> {
         unsafe {
             self.device.end_command_buffer(self.command_buffer)?;
@@ -428,7 +531,6 @@ impl Downloader {
         let download_buffer = resource_manager.create_buffer(
             "download buffer",
             total_size,
-            vk::BufferUsageFlags::TRANSFER_DST,
             MemoryLocation::GpuToCpu,
         )?;
 
@@ -467,6 +569,16 @@ impl Downloader {
     }
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::NoUninit)]
+struct PushConstants {
+    lhs: vk::DeviceAddress,
+    rhs: vk::DeviceAddress,
+    out: vk::DeviceAddress,
+    count: u32,
+    _padding: u32,
+}
+
 fn main() -> Result<()> {
     let gpu = Gpu::new()?;
 
@@ -475,25 +587,36 @@ fn main() -> Result<()> {
     let mut downloader = Downloader::new();
     let executor = Executor::new(&gpu, gpu.queue_family_index)?;
 
-    let a = uploader.add(
-        &mut resource_manager,
-        "a",
-        &[1, 2, 3],
-        vk::BufferUsageFlags::STORAGE_BUFFER,
-    )?;
-    let b = uploader.add(
-        &mut resource_manager,
-        "b",
-        &[4, 5, 6],
-        vk::BufferUsageFlags::STORAGE_BUFFER,
-    )?;
+    let pipeline =
+        resource_manager.add_pipeline::<PushConstants>(include_bytes!("../shaders/shader.spv"))?;
+
+    let (a_ptr, a) = uploader.add(&mut resource_manager, "a", &[1, 2, 3])?;
+    let (b_ptr, b) = uploader.add(&mut resource_manager, "b", &[4, 5, 6])?;
+    let (out_ptr, out) = resource_manager.add_buffer("out", 3 * 4, MemoryLocation::GpuOnly)?;
     uploader.upload(&mut resource_manager, &executor, gpu.queue)?;
+
+    let count = 3;
+    let constants = PushConstants {
+        lhs: a_ptr,
+        rhs: b_ptr,
+        out: out_ptr,
+        count,
+        _padding: 0,
+    };
+    executor.dispatch(
+        resource_manager.get_pipeline(pipeline),
+        &constants,
+        UVec3::new(count.div_ceil(128), 1, 1),
+    )?;
+    executor.execute(gpu.queue)?;
 
     downloader.add(a);
     downloader.add(b);
+    downloader.add(out);
     let downloads = downloader.download(&mut resource_manager, &executor, gpu.queue)?;
     dbg!(downloads.get::<i32>(&resource_manager, a)?);
     dbg!(downloads.get::<i32>(&resource_manager, b)?);
+    dbg!(downloads.get::<i32>(&resource_manager, out)?);
 
     Ok(())
 }

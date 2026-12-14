@@ -10,7 +10,7 @@ struct Params
 Params params;
 
 [shader("compute")]
-[numthreads(1, 1, 1)]
+[numthreads(128, 1, 1)]
 void main_add(uint3 tid: SV_DispatchThreadID)
 {
     let i = tid.x;
