@@ -11,6 +11,7 @@ use gpu_allocator::{
     AllocationSizes, AllocatorDebugSettings, MemoryLocation,
     vulkan::{Allocation, AllocationCreateDesc, AllocationScheme, Allocator, AllocatorCreateDesc},
 };
+use image::ColorType;
 use slotmap::{SlotMap, new_key_type};
 
 struct Gpu {
@@ -44,7 +45,8 @@ impl Gpu {
 
             let mut vulkan12 = vk::PhysicalDeviceVulkan12Features::default()
                 .buffer_device_address(true)
-                .timeline_semaphore(true);
+                .timeline_semaphore(true)
+                .shader_int8(true);
 
             let device = instance.create_device(
                 physical_device,
@@ -615,51 +617,52 @@ impl Downloader {
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::NoUninit)]
 struct PushConstants {
-    lhs: vk::DeviceAddress,
-    rhs: vk::DeviceAddress,
+    input: vk::DeviceAddress,
     out: vk::DeviceAddress,
-    count: u32,
-    _padding: u32,
+    width: u32,
+    height: u32,
 }
 
 fn main() -> Result<()> {
     let gpu = Gpu::new()?;
-
     let mut resource_manager = ResourceManager::new(&gpu)?;
-    let mut uploader = Uploader::new();
-    let mut downloader = Downloader::new();
     let mut executor = Executor::new(&gpu, 3)?;
+
+    let image =
+        image::load_from_memory(include_bytes!("../assets/The_Great_Wave_off_Kanagawa.jpg"))?
+            .to_rgba8();
+    let (width, height) = image.dimensions();
+
+    let mut uploader = Uploader::new();
+    let (img_ptr, img) = uploader.add(&mut resource_manager, "image", image.as_raw())?;
+    let (out_ptr, out) =
+        resource_manager.add_buffer("out", (width * height * 4).into(), MemoryLocation::GpuOnly)?;
+    let (upload, upload_buffer) = uploader.upload(&mut resource_manager, &mut executor, None)?;
+    drop(image);
 
     let pipeline =
         resource_manager.add_pipeline::<PushConstants>(include_bytes!("../shaders/shader.spv"))?;
 
-    let (a_ptr, a) = uploader.add(&mut resource_manager, "a", &[1, 2, 3])?;
-    let (b_ptr, b) = uploader.add(&mut resource_manager, "b", &[4, 5, 6])?;
-    let (out_ptr, out) = resource_manager.add_buffer("out", 3 * 4, MemoryLocation::GpuOnly)?;
-    let (upload, upload_buffer) = uploader.upload(&mut resource_manager, &mut executor, None)?;
-
     let count = 3;
     let constants = PushConstants {
-        lhs: a_ptr,
-        rhs: b_ptr,
+        input: img_ptr,
         out: out_ptr,
-        count,
-        _padding: 0,
+        width,
+        height,
     };
     executor.dispatch(
         resource_manager.get_pipeline(pipeline),
         &constants,
-        UVec3::new(count.div_ceil(128), 1, 1),
+        UVec3::new(width.div_ceil(16), height.div_ceil(16), 1),
     )?;
     let compute = executor.execute(Some(upload))?;
 
-    downloader.add(a);
-    downloader.add(b);
+    let mut downloader = Downloader::new();
     downloader.add(out);
     let downloads = downloader.download(&mut resource_manager, &mut executor, Some(compute))?;
-    dbg!(downloads.get::<i32>(&resource_manager, a)?);
-    dbg!(downloads.get::<i32>(&resource_manager, b)?);
-    dbg!(downloads.get::<i32>(&resource_manager, out)?);
+    let bytes = downloads.get::<u8>(&resource_manager, out)?;
+
+    image::save_buffer("image.png", bytes, width, height, ColorType::Rgba8)?;
 
     Ok(())
 }
