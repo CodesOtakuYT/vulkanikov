@@ -9,9 +9,11 @@ struct Params
 [[vk_push_constant]]
 Params params;
 
+const static float3 REC709_LUMA = float3(0.2126, 0.7152, 0.0722);
+
 [shader("compute")]
 [numthreads(16, 16, 1)]
-void main_add(uint3 tid: SV_DispatchThreadID)
+func main_add(uint3 tid: SV_DispatchThreadID) -> void
 {
     let x = tid.x;
     let y = tid.y;
@@ -19,10 +21,30 @@ void main_add(uint3 tid: SV_DispatchThreadID)
     if(x >= params.width || y >= params.height)
         return;
 
-    let i = y * params.width + x;
+    uint4 c = uint4(0);
 
-    let rgba = unpackUint4x8ToUint32(params.in[i]);
-    let coefficients = float3(0.2126, 0.7152, 0.0722);
-    let gray = uint(dot(rgba.rgb, coefficients));
-    params.out[i] = packUint4x8(uint4(uint3(gray), rgba.a));
+    let k = 64;
+    let kernelSize = k * 2 + 1;
+    let samples = kernelSize * kernelSize;
+
+    for(int i = -k; i <= k; i++) {
+        for(int j = -k; j <= k; j++) {
+            let rgba = unpackUint4x8ToUint32(params.in[f(x + i, y + j)]);
+            c += rgba;
+        }
+    }
+
+    c /= samples;
+
+    params.out[f(x, y)] = packUint4x8(c);
+}
+
+func f(int x, int y) -> uint {
+    let sx = clamp(x, 0, int(params.width) - 1);
+    let sy = clamp(y, 0, int(params.height) - 1);
+    return sy * params.width + sx;
+}
+
+func gray(float3 color) -> float {
+    return dot(color, REC709_LUMA);
 }
