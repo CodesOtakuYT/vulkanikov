@@ -621,6 +621,8 @@ struct PushConstants {
     out: vk::DeviceAddress,
     width: u32,
     height: u32,
+    axis: i32,
+    _padding: u32,
 }
 
 fn main() -> Result<()> {
@@ -643,24 +645,39 @@ fn main() -> Result<()> {
     let pipeline =
         resource_manager.add_pipeline::<PushConstants>(include_bytes!("../shaders/shader.spv"))?;
 
-    let count = 3;
-    let constants = PushConstants {
-        input: img_ptr,
-        out: out_ptr,
-        width,
-        height,
-    };
     executor.dispatch(
         resource_manager.get_pipeline(pipeline),
-        &constants,
+        &PushConstants {
+            input: img_ptr,
+            out: out_ptr,
+            width,
+            height,
+            axis: -1,
+            _padding: 0,
+        },
         UVec3::new(width.div_ceil(16), height.div_ceil(16), 1),
     )?;
-    let compute = executor.execute(Some(upload))?;
+    let horizontal_blur = executor.execute(Some(upload))?;
+
+    executor.dispatch(
+        resource_manager.get_pipeline(pipeline),
+        &PushConstants {
+            input: out_ptr,
+            out: img_ptr,
+            width,
+            height,
+            axis: 1,
+            _padding: 0,
+        },
+        UVec3::new(width.div_ceil(16), height.div_ceil(16), 1),
+    )?;
+    let vertical_blur = executor.execute(Some(horizontal_blur))?;
 
     let mut downloader = Downloader::new();
-    downloader.add(out);
-    let downloads = downloader.download(&mut resource_manager, &mut executor, Some(compute))?;
-    let bytes = downloads.get::<u8>(&resource_manager, out)?;
+    downloader.add(img);
+    let downloads =
+        downloader.download(&mut resource_manager, &mut executor, Some(vertical_blur))?;
+    let bytes = downloads.get::<u8>(&resource_manager, img)?;
 
     image::save_buffer("image.png", bytes, width, height, ColorType::Rgba8)?;
 
