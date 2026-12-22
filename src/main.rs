@@ -42,7 +42,8 @@ impl GpuCore {
 
             let display_handle = window.display_handle()?.as_raw();
             let window_handle = window.window_handle()?.as_raw();
-            let extension_names = ash_window::enumerate_required_extensions(display_handle)?.to_vec();
+            let extension_names =
+                ash_window::enumerate_required_extensions(display_handle)?.to_vec();
 
             let instance = entry.create_instance(
                 &vk::InstanceCreateInfo::default()
@@ -72,7 +73,8 @@ impl GpuCore {
                             .ok()?
                             .iter()
                             .any(|e| {
-                                CStr::from_ptr(e.extension_name.as_ptr()) == ash::khr::swapchain::NAME
+                                CStr::from_ptr(e.extension_name.as_ptr())
+                                    == ash::khr::swapchain::NAME
                             });
                         (has_queue && has_present && has_swapchain).then_some((pd, i))
                     })
@@ -350,19 +352,22 @@ impl ResourceManager {
 
     fn retire_buffer(&mut self, id: BufferId) {
         if let Some(buffer) = self.buffers.remove(id) {
-            self.retired.push((buffer.last_used, RetiredResource::Buffer(buffer)));
+            self.retired
+                .push((buffer.last_used, RetiredResource::Buffer(buffer)));
         }
     }
 
     fn retire_image(&mut self, id: ImageId) {
         if let Some(image) = self.images.remove(id) {
-            self.retired.push((image.last_used, RetiredResource::Image(image)));
+            self.retired
+                .push((image.last_used, RetiredResource::Image(image)));
         }
     }
 
     fn retire_pipeline(&mut self, id: PipelineId) {
         if let Some(pipeline) = self.pipelines.remove(id) {
-            self.retired.push((pipeline.last_used, RetiredResource::Pipeline(pipeline)));
+            self.retired
+                .push((pipeline.last_used, RetiredResource::Pipeline(pipeline)));
         }
     }
 
@@ -426,7 +431,11 @@ impl ResourceManager {
 
             self.device.destroy_shader_module(module, None);
 
-            Ok(Pipeline { handle, layout, last_used: 0 })
+            Ok(Pipeline {
+                handle,
+                layout,
+                last_used: 0,
+            })
         }
     }
 
@@ -626,7 +635,6 @@ impl Executor {
         }
     }
 
-
     fn begin_current(&self) -> Result<()> {
         unsafe {
             self.device.begin_command_buffer(
@@ -685,7 +693,11 @@ impl Executor {
         Ok(())
     }
 
-    fn execute(&mut self, wait: Option<u64>, resource_manager: &mut ResourceManager) -> Result<u64> {
+    fn execute(
+        &mut self,
+        wait: Option<u64>,
+        resource_manager: &mut ResourceManager,
+    ) -> Result<u64> {
         self.execute_with_binary(wait, &[], &[], &[], resource_manager)
     }
 
@@ -698,7 +710,13 @@ impl Executor {
         render_finished: vk::Semaphore,
         resource_manager: &mut ResourceManager,
     ) -> Result<u64> {
-        self.execute_with_binary(None, &[image_available], &[wait_stage], &[render_finished], resource_manager)
+        self.execute_with_binary(
+            None,
+            &[image_available],
+            &[wait_stage],
+            &[render_finished],
+            resource_manager,
+        )
     }
 
     fn execute_with_binary(
@@ -744,7 +762,8 @@ impl Executor {
                 .wait_dst_stage_mask(&dst_stages)
                 .signal_semaphores(&signal_semaphores)
                 .push_next(&mut timeline_info);
-            self.device.queue_submit(self.queue, &[submit], vk::Fence::null())?;
+            self.device
+                .queue_submit(self.queue, &[submit], vk::Fence::null())?;
             self.values[self.index] = value;
             self.index = (self.index + 1) % self.command_buffers.len();
             let new_value = self.values[self.index];
@@ -877,8 +896,6 @@ impl Downloader {
             buffer: download_id,
             ranges,
         })
-
-
     }
 }
 
@@ -977,7 +994,9 @@ impl Swapchain {
                 caps.current_extent
             } else {
                 vk::Extent2D {
-                    width: size.width.clamp(caps.min_image_extent.width, caps.max_image_extent.width),
+                    width: size
+                        .width
+                        .clamp(caps.min_image_extent.width, caps.max_image_extent.width),
                     height: size
                         .height
                         .clamp(caps.min_image_extent.height, caps.max_image_extent.height),
@@ -998,7 +1017,9 @@ impl Swapchain {
                     .image_color_space(format.color_space)
                     .image_extent(extent)
                     .image_array_layers(1)
-                    .image_usage(vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::COLOR_ATTACHMENT)
+                    .image_usage(
+                        vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::COLOR_ATTACHMENT,
+                    )
                     .image_sharing_mode(vk::SharingMode::EXCLUSIVE)
                     .pre_transform(caps.current_transform)
                     .composite_alpha(vk::CompositeAlphaFlagsKHR::OPAQUE)
@@ -1011,7 +1032,10 @@ impl Swapchain {
             let images = present.swapchain_loader.get_swapchain_images(handle)?;
             let mut render_finished = Vec::with_capacity(images.len());
             for _ in &images {
-                render_finished.push(gpu.device.create_semaphore(&vk::SemaphoreCreateInfo::default(), None)?);
+                render_finished.push(
+                    gpu.device
+                        .create_semaphore(&vk::SemaphoreCreateInfo::default(), None)?,
+                );
             }
             Ok(Self {
                 handle,
@@ -1028,7 +1052,9 @@ impl Swapchain {
             for &s in &self.render_finished {
                 gpu.device.destroy_semaphore(s, None);
             }
-            present.swapchain_loader.destroy_swapchain(self.handle, None);
+            present
+                .swapchain_loader
+                .destroy_swapchain(self.handle, None);
         }
     }
 }
@@ -1042,7 +1068,8 @@ impl FrameSync {
         unsafe {
             let mut image_available = Vec::with_capacity(count);
             for _ in 0..count {
-                image_available.push(device.create_semaphore(&vk::SemaphoreCreateInfo::default(), None)?);
+                image_available
+                    .push(device.create_semaphore(&vk::SemaphoreCreateInfo::default(), None)?);
             }
             Ok(Self {
                 image_available,
@@ -1091,17 +1118,19 @@ impl Renderer {
         let (image_width, image_height) = image.dimensions();
 
         let mut uploader = Uploader::new();
-        let (result_ptr, result_buffer) = uploader.add(&mut resource_manager, "image", image.as_raw())?;
+        let (result_ptr, result_buffer) =
+            uploader.add(&mut resource_manager, "image", image.as_raw())?;
         let (scratch_ptr, scratch_buffer) = resource_manager.add_buffer(
             "scratch",
             (image_width * image_height * 4).into(),
             MemoryLocation::GpuOnly,
         )?;
-        let (upload, _upload_buffer) = uploader.upload(&mut resource_manager, &mut executor, None)?;
+        let (upload, _upload_buffer) =
+            uploader.upload(&mut resource_manager, &mut executor, None)?;
         drop(image);
 
-        let pipeline =
-            resource_manager.add_pipeline::<PushConstants>(include_bytes!("../shaders/shader.spv"))?;
+        let pipeline = resource_manager
+            .add_pipeline::<PushConstants>(include_bytes!("../shaders/shader.spv"))?;
 
         executor.dispatch(
             resource_manager.get_pipeline(pipeline),
@@ -1144,7 +1173,15 @@ impl Renderer {
             vk::Format::R8G8B8A8_UNORM,
             vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC,
         )?;
-        Self::record_upload_to_image(&gpu, &executor, &resource_manager, result_buffer, source_image, image_width, image_height)?;
+        Self::record_upload_to_image(
+            &gpu,
+            &executor,
+            &resource_manager,
+            result_buffer,
+            source_image,
+            image_width,
+            image_height,
+        )?;
         resource_manager.mark_buffer_used(result_buffer, vertical_blur);
         resource_manager.mark_image_used(source_image, vertical_blur);
         let upload_done = executor.execute(Some(vertical_blur), &mut resource_manager)?;
@@ -1186,7 +1223,9 @@ impl Renderer {
             for &s in &self.swapchain.render_finished {
                 self.gpu.device.destroy_semaphore(s, None);
             }
-            self.present.swapchain_loader.destroy_swapchain(old_handle, None);
+            self.present
+                .swapchain_loader
+                .destroy_swapchain(old_handle, None);
         }
         self.swapchain = new_swapchain;
         Ok(())
@@ -1235,7 +1274,11 @@ impl Renderer {
                     base_array_layer: 0,
                     layer_count: 1,
                 })
-                .image_extent(vk::Extent3D { width, height, depth: 1 });
+                .image_extent(vk::Extent3D {
+                    width,
+                    height,
+                    depth: 1,
+                });
             gpu.device.cmd_copy_buffer_to_image(
                 cmd,
                 buffer.handle,
@@ -1310,7 +1353,9 @@ impl Renderer {
                 cmd,
                 image,
                 vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                &vk::ClearColorValue { float32: [0.0, 0.0, 0.0, 1.0] },
+                &vk::ClearColorValue {
+                    float32: [0.0, 0.0, 0.0, 1.0],
+                },
                 &[subresource],
             );
 
@@ -1340,7 +1385,11 @@ impl Renderer {
                 })
                 .src_offsets([
                     vk::Offset3D { x: 0, y: 0, z: 0 },
-                    vk::Offset3D { x: self.image_width as i32, y: self.image_height as i32, z: 1 },
+                    vk::Offset3D {
+                        x: self.image_width as i32,
+                        y: self.image_height as i32,
+                        z: 1,
+                    },
                 ])
                 .dst_subresource(vk::ImageSubresourceLayers {
                     aspect_mask: vk::ImageAspectFlags::COLOR,
@@ -1349,8 +1398,16 @@ impl Renderer {
                     layer_count: 1,
                 })
                 .dst_offsets([
-                    vk::Offset3D { x: off_x, y: off_y, z: 0 },
-                    vk::Offset3D { x: off_x + dst_w as i32, y: off_y + dst_h as i32, z: 1 },
+                    vk::Offset3D {
+                        x: off_x,
+                        y: off_y,
+                        z: 0,
+                    },
+                    vk::Offset3D {
+                        x: off_x + dst_w as i32,
+                        y: off_y + dst_h as i32,
+                        z: 1,
+                    },
                 ]);
             let source_image = self.resource_manager.get_image(self.source_image)?;
             device.cmd_blit_image(
@@ -1412,7 +1469,8 @@ impl Renderer {
 
         self.record_present(image_index)?;
         let submit_value = self.executor.pending_value();
-        self.resource_manager.mark_image_used(self.source_image, submit_value);
+        self.resource_manager
+            .mark_image_used(self.source_image, submit_value);
         self.executor.submit_present(
             image_available,
             vk::PipelineStageFlags::TRANSFER,
@@ -1432,7 +1490,9 @@ impl Renderer {
         match present {
             Ok(false) if !suboptimal => {}
             Ok(true) | Ok(false) | Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
-                if suboptimal || matches!(present, Ok(true) | Err(vk::Result::ERROR_OUT_OF_DATE_KHR)) {
+                if suboptimal
+                    || matches!(present, Ok(true) | Err(vk::Result::ERROR_OUT_OF_DATE_KHR))
+                {
                     self.recreate_swapchain()?;
                 }
             }
