@@ -13,7 +13,6 @@ use gpu_allocator::{
     AllocationSizes, AllocatorDebugSettings, MemoryLocation,
     vulkan::{Allocation, AllocationCreateDesc, AllocationScheme, Allocator, AllocatorCreateDesc},
 };
-use image::ColorType;
 use slotmap::{SlotMap, new_key_type};
 use winit::{
     application::ApplicationHandler,
@@ -22,6 +21,25 @@ use winit::{
     raw_window_handle::{HasDisplayHandle, HasWindowHandle},
     window::{Window, WindowId},
 };
+
+const FRAMES_IN_FLIGHT: usize = 2;
+
+const COLOR_RANGE: vk::ImageSubresourceRange = vk::ImageSubresourceRange {
+    aspect_mask: vk::ImageAspectFlags::COLOR,
+    base_mip_level: 0,
+    level_count: 1,
+    base_array_layer: 0,
+    layer_count: 1,
+};
+
+const COLOR_LAYERS: vk::ImageSubresourceLayers = vk::ImageSubresourceLayers {
+    aspect_mask: vk::ImageAspectFlags::COLOR,
+    mip_level: 0,
+    base_array_layer: 0,
+    layer_count: 1,
+};
+
+// ---------------------------------------------------------------- device
 
 struct GpuCore {
     queue: vk::Queue,
@@ -63,8 +81,9 @@ impl GpuCore {
                     let families = instance.get_physical_device_queue_family_properties(pd);
                     families.iter().enumerate().find_map(|(i, p)| {
                         let i = i as u32;
-                        let has_queue = p.queue_flags.contains(vk::QueueFlags::GRAPHICS)
-                            && p.queue_flags.contains(vk::QueueFlags::COMPUTE);
+                        let has_queue = p
+                            .queue_flags
+                            .contains(vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE);
                         let has_present = surface_loader
                             .get_physical_device_surface_support(pd, i, surface)
                             .unwrap_or(false);
@@ -125,6 +144,9 @@ impl Drop for GpuCore {
         }
     }
 }
+
+// ---------------------------------------------------------------- resources
+
 new_key_type! {
     struct BufferId;
     struct PipelineId;
@@ -148,9 +170,6 @@ struct Pipeline {
 struct GpuImage {
     handle: vk::Image,
     allocation: Allocation,
-    width: u32,
-    height: u32,
-    format: vk::Format,
     last_used: u64,
 }
 
@@ -168,8 +187,9 @@ struct ResourceManager {
     allocator: Allocator,
     device: ash::Device,
 }
+
 impl ResourceManager {
-    fn new(gpu: &GpuCore) -> Result<ResourceManager> {
+    fn new(gpu: &GpuCore) -> Result<Self> {
         let allocator = Allocator::new(&AllocatorCreateDesc {
             instance: gpu.instance.clone(),
             device: gpu.device.clone(),
@@ -178,22 +198,19 @@ impl ResourceManager {
             buffer_device_address: true,
             allocation_sizes: AllocationSizes::default(),
         })?;
-        let buffers = SlotMap::default();
-        let pipelines = SlotMap::default();
-        let images = SlotMap::default();
         Ok(Self {
-            buffers,
+            buffers: SlotMap::default(),
+            pipelines: SlotMap::default(),
+            images: SlotMap::default(),
+            retired: Vec::new(),
             allocator,
             device: gpu.device.clone(),
-            pipelines,
-            images,
-            retired: Vec::new(),
         })
     }
 
-    fn create_buffer(&mut self, name: &str, size: u64, location: MemoryLocation) -> Result<Buffer> {
+    fn add_buffer(&mut self, name: &str, size: u64, location: MemoryLocation) -> Result<BufferId> {
         unsafe {
-            let buffer = self.device.create_buffer(
+            let handle = self.device.create_buffer(
                 &vk::BufferCreateInfo::default().size(size).usage(
                     vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS
                         | vk::BufferUsageFlags::TRANSFER_DST
@@ -204,68 +221,28 @@ impl ResourceManager {
             )?;
 
             let allocation = self.allocator.allocate(&AllocationCreateDesc {
-                name: name,
-                requirements: self.device.get_buffer_memory_requirements(buffer),
+                name,
+                requirements: self.device.get_buffer_memory_requirements(handle),
                 location,
                 linear: true,
                 allocation_scheme: AllocationScheme::GpuAllocatorManaged,
             })?;
 
             self.device
-                .bind_buffer_memory(buffer, allocation.memory(), allocation.offset())?;
+                .bind_buffer_memory(handle, allocation.memory(), allocation.offset())?;
 
             let address = self
                 .device
-                .get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buffer));
+                .get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(handle));
 
-            Ok(Buffer {
-                handle: buffer,
+            Ok(self.buffers.insert(Buffer {
+                handle,
                 allocation,
                 size,
                 address,
                 last_used: 0,
-            })
+            }))
         }
-    }
-
-    fn add_buffer(
-        &mut self,
-        name: &str,
-        size: u64,
-        location: MemoryLocation,
-    ) -> Result<(vk::DeviceAddress, BufferId)> {
-        let buffer = self.create_buffer(name, size, location)?;
-        Ok((buffer.address, self.buffers.insert(buffer)))
-    }
-
-    fn destroy_buffer(
-        device: &ash::Device,
-        allocator: &mut Allocator,
-        buffer: Buffer,
-    ) -> Result<()> {
-        let Buffer {
-            handle, allocation, ..
-        } = buffer;
-        unsafe { device.destroy_buffer(handle, None) };
-        allocator.free(allocation)?;
-
-        Ok(())
-    }
-
-    fn remove_buffer(&mut self, id: BufferId) -> Result<()> {
-        self.retire_buffer(id);
-        Ok(())
-    }
-
-    fn get_buffer(&self, id: BufferId) -> Result<&Buffer> {
-        self.buffers.get(id).context("Invalid buffer ID")
-    }
-
-    fn get_buffers<'a>(
-        &self,
-        ids: impl Iterator<Item = &'a BufferId>,
-    ) -> impl Iterator<Item = Result<&Buffer>> {
-        ids.map(|id| self.get_buffer(*id))
     }
 
     fn add_image(
@@ -295,12 +272,11 @@ impl ResourceManager {
                     .initial_layout(vk::ImageLayout::UNDEFINED),
                 None,
             )?;
-            let requirements = self.device.get_image_memory_requirements(handle);
             let allocation = self.allocator.allocate(&AllocationCreateDesc {
                 name,
-                requirements,
+                requirements: self.device.get_image_memory_requirements(handle),
                 location: MemoryLocation::GpuOnly,
-                linear: true,
+                linear: false,
                 allocation_scheme: AllocationScheme::GpuAllocatorManaged,
             })?;
             self.device
@@ -308,98 +284,14 @@ impl ResourceManager {
             Ok(self.images.insert(GpuImage {
                 handle,
                 allocation,
-                width,
-                height,
-                format,
                 last_used: 0,
             }))
         }
     }
 
-    fn get_image(&self, id: ImageId) -> Result<&GpuImage> {
-        self.images.get(id).context("Invalid image ID")
-    }
-
-    fn destroy_image_res(
-        device: &ash::Device,
-        allocator: &mut Allocator,
-        image: GpuImage,
-    ) -> Result<()> {
-        unsafe {
-            device.destroy_image(image.handle, None);
-        }
-        allocator.free(image.allocation)?;
-        Ok(())
-    }
-
-    fn mark_buffer_used(&mut self, id: BufferId, value: u64) {
-        if let Some(b) = self.buffers.get_mut(id) {
-            b.last_used = b.last_used.max(value);
-        }
-    }
-
-    fn mark_image_used(&mut self, id: ImageId, value: u64) {
-        if let Some(i) = self.images.get_mut(id) {
-            i.last_used = i.last_used.max(value);
-        }
-    }
-
-    fn mark_pipeline_used(&mut self, id: PipelineId, value: u64) {
-        if let Some(p) = self.pipelines.get_mut(id) {
-            p.last_used = p.last_used.max(value);
-        }
-    }
-
-    fn retire_buffer(&mut self, id: BufferId) {
-        if let Some(buffer) = self.buffers.remove(id) {
-            self.retired
-                .push((buffer.last_used, RetiredResource::Buffer(buffer)));
-        }
-    }
-
-    fn retire_image(&mut self, id: ImageId) {
-        if let Some(image) = self.images.remove(id) {
-            self.retired
-                .push((image.last_used, RetiredResource::Image(image)));
-        }
-    }
-
-    fn retire_pipeline(&mut self, id: PipelineId) {
-        if let Some(pipeline) = self.pipelines.remove(id) {
-            self.retired
-                .push((pipeline.last_used, RetiredResource::Pipeline(pipeline)));
-        }
-    }
-
-    /// Destroy retired resources whose last-used timeline value has completed.
-    /// Garbage collection is done right before waiting on a timeline value.
-    fn collect_garbage(&mut self, completed_value: u64) {
-        let mut i = 0;
-        while i < self.retired.len() {
-            if self.retired[i].0 <= completed_value {
-                let (_value, res) = self.retired.swap_remove(i);
-                match res {
-                    RetiredResource::Buffer(buffer) => {
-                        let _ = Self::destroy_buffer(&self.device, &mut self.allocator, buffer);
-                    }
-                    RetiredResource::Image(image) => {
-                        let _ = Self::destroy_image_res(&self.device, &mut self.allocator, image);
-                    }
-                    RetiredResource::Pipeline(pipeline) => unsafe {
-                        self.device.destroy_pipeline(pipeline.handle, None);
-                        self.device.destroy_pipeline_layout(pipeline.layout, None);
-                    },
-                }
-            } else {
-                i += 1;
-            }
-        }
-    }
-
-    fn create_pipeline<P>(&self, bytes: &[u8]) -> Result<Pipeline> {
+    fn add_pipeline<P>(&mut self, bytes: &[u8]) -> Result<PipelineId> {
         unsafe {
             let code = ash::util::read_spv(&mut std::io::Cursor::new(bytes))?;
-
             let module = self
                 .device
                 .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None)?;
@@ -413,174 +305,142 @@ impl ResourceManager {
                 None,
             )?;
 
-            let handle = self
-                .device
-                .create_compute_pipelines(
-                    vk::PipelineCache::null(),
-                    &[vk::ComputePipelineCreateInfo::default()
-                        .layout(layout)
-                        .stage(
-                            vk::PipelineShaderStageCreateInfo::default()
-                                .stage(vk::ShaderStageFlags::COMPUTE)
-                                .module(module)
-                                .name(c"main"),
-                        )],
-                    None,
-                )
-                .map_err(|(_, r)| r)?[0];
-
+            let result = self.device.create_compute_pipelines(
+                vk::PipelineCache::null(),
+                &[vk::ComputePipelineCreateInfo::default()
+                    .layout(layout)
+                    .stage(
+                        vk::PipelineShaderStageCreateInfo::default()
+                            .stage(vk::ShaderStageFlags::COMPUTE)
+                            .module(module)
+                            .name(c"main"),
+                    )],
+                None,
+            );
             self.device.destroy_shader_module(module, None);
 
-            Ok(Pipeline {
+            let handle = match result {
+                Ok(pipelines) => pipelines[0],
+                Err((_, error)) => {
+                    self.device.destroy_pipeline_layout(layout, None);
+                    return Err(error.into());
+                }
+            };
+
+            Ok(self.pipelines.insert(Pipeline {
                 handle,
                 layout,
                 last_used: 0,
-            })
+            }))
         }
     }
 
-    fn add_pipeline<P>(&mut self, bytes: &[u8]) -> Result<PipelineId> {
-        Ok(self.pipelines.insert(self.create_pipeline::<P>(bytes)?))
+    fn buffer(&self, id: BufferId) -> Result<&Buffer> {
+        self.buffers.get(id).context("Invalid buffer ID")
+    }
+
+    fn image(&self, id: ImageId) -> Result<&GpuImage> {
+        self.images.get(id).context("Invalid image ID")
+    }
+
+    /// Record that the submission signalling `value` uses this buffer.
+    fn use_buffer(&mut self, id: BufferId, value: u64) -> Result<&Buffer> {
+        let buffer = self.buffers.get_mut(id).context("Invalid buffer ID")?;
+        buffer.last_used = buffer.last_used.max(value);
+        Ok(buffer)
+    }
+
+    fn use_image(&mut self, id: ImageId, value: u64) -> Result<&GpuImage> {
+        let image = self.images.get_mut(id).context("Invalid image ID")?;
+        image.last_used = image.last_used.max(value);
+        Ok(image)
+    }
+
+    fn use_pipeline(&mut self, id: PipelineId, value: u64) -> Result<&Pipeline> {
+        let pipeline = self.pipelines.get_mut(id).context("Invalid pipeline ID")?;
+        pipeline.last_used = pipeline.last_used.max(value);
+        Ok(pipeline)
+    }
+
+    // Removal is always deferred until the GPU has finished with the resource.
+    fn remove_buffer(&mut self, id: BufferId) {
+        if let Some(b) = self.buffers.remove(id) {
+            self.retired.push((b.last_used, RetiredResource::Buffer(b)));
+        }
+    }
+
+    fn remove_image(&mut self, id: ImageId) {
+        if let Some(i) = self.images.remove(id) {
+            self.retired.push((i.last_used, RetiredResource::Image(i)));
+        }
     }
 
     fn remove_pipeline(&mut self, id: PipelineId) {
-        if let Some(pipeline) = self.pipelines.remove(id) {
-            unsafe {
-                self.device.destroy_pipeline(pipeline.handle, None);
-                self.device.destroy_pipeline_layout(pipeline.layout, None);
-            }
-        };
+        if let Some(p) = self.pipelines.remove(id) {
+            self.retired
+                .push((p.last_used, RetiredResource::Pipeline(p)));
+        }
     }
 
-    fn get_pipeline(&self, id: PipelineId) -> &Pipeline {
-        &self.pipelines[id]
+    fn destroy(device: &ash::Device, allocator: &mut Allocator, resource: RetiredResource) {
+        unsafe {
+            let freed = match resource {
+                RetiredResource::Buffer(buffer) => {
+                    device.destroy_buffer(buffer.handle, None);
+                    allocator.free(buffer.allocation)
+                }
+                RetiredResource::Image(image) => {
+                    device.destroy_image(image.handle, None);
+                    allocator.free(image.allocation)
+                }
+                RetiredResource::Pipeline(pipeline) => {
+                    device.destroy_pipeline(pipeline.handle, None);
+                    device.destroy_pipeline_layout(pipeline.layout, None);
+                    Ok(())
+                }
+            };
+            if let Err(e) = freed {
+                eprintln!("failed to free allocation: {e}");
+            }
+        }
+    }
+
+    /// Destroy retired resources whose last-used timeline value has completed.
+    fn collect_garbage(&mut self, completed_value: u64) {
+        let mut i = 0;
+        while i < self.retired.len() {
+            if self.retired[i].0 <= completed_value {
+                let (_, resource) = self.retired.swap_remove(i);
+                Self::destroy(&self.device, &mut self.allocator, resource);
+            } else {
+                i += 1;
+            }
+        }
     }
 }
 
 impl Drop for ResourceManager {
+    /// The owner must make the device idle before dropping this.
     fn drop(&mut self) {
-        let retired = std::mem::take(&mut self.retired);
-        for (_value, res) in retired {
-            match res {
-                RetiredResource::Buffer(buffer) => {
-                    let _ = Self::destroy_buffer(&self.device, &mut self.allocator, buffer);
-                }
-                RetiredResource::Image(image) => {
-                    let _ = Self::destroy_image_res(&self.device, &mut self.allocator, image);
-                }
-                RetiredResource::Pipeline(pipeline) => unsafe {
-                    self.device.destroy_pipeline(pipeline.handle, None);
-                    self.device.destroy_pipeline_layout(pipeline.layout, None);
-                },
-            }
-        }
-        for (_id, image) in self.images.drain() {
-            let _ = Self::destroy_image_res(&self.device, &mut self.allocator, image);
-        }
-        for (_id, buffer) in self.buffers.drain() {
-            let _ = Self::destroy_buffer(&self.device, &mut self.allocator, buffer);
-        }
-        for (_id, pipeline) in self.pipelines.drain() {
-            unsafe {
-                self.device.destroy_pipeline(pipeline.handle, None);
-                self.device.destroy_pipeline_layout(pipeline.layout, None);
-            }
+        let retired = std::mem::take(&mut self.retired)
+            .into_iter()
+            .map(|(_, r)| r);
+        let images = self.images.drain().map(|(_, i)| RetiredResource::Image(i));
+        let buffers = self
+            .buffers
+            .drain()
+            .map(|(_, b)| RetiredResource::Buffer(b));
+        let pipelines = self
+            .pipelines
+            .drain()
+            .map(|(_, p)| RetiredResource::Pipeline(p));
+        for resource in retired.chain(images).chain(buffers).chain(pipelines) {
+            Self::destroy(&self.device, &mut self.allocator, resource);
         }
     }
 }
 
-struct PendingUpload<'data> {
-    buffer: vk::Buffer,
-    data: &'data [u8],
-}
-
-struct Uploader<'data> {
-    pending: Vec<PendingUpload<'data>>,
-}
-
-impl<'data> Uploader<'data> {
-    fn new() -> Self {
-        Self {
-            pending: Vec::new(),
-        }
-    }
-
-    fn add<T: bytemuck::Pod>(
-        &mut self,
-        resource_manager: &mut ResourceManager,
-        name: &str,
-        data: &'data [T],
-    ) -> Result<(vk::DeviceAddress, BufferId)> {
-        let buffer = resource_manager.create_buffer(
-            name,
-            std::mem::size_of_val(data) as u64,
-            MemoryLocation::GpuOnly,
-        )?;
-
-        self.pending.push(PendingUpload {
-            buffer: buffer.handle,
-            data: bytemuck::cast_slice(data),
-        });
-
-        Ok((buffer.address, resource_manager.buffers.insert(buffer)))
-    }
-
-    fn upload(
-        &mut self,
-        resource_manager: &mut ResourceManager,
-        executor: &mut Executor,
-        wait: Option<u64>,
-    ) -> Result<(u64, BufferId)> {
-        let size = self
-            .pending
-            .iter()
-            .map(|p| std::mem::size_of_val(p.data) as u64)
-            .sum();
-
-        let mut upload_buffer: Buffer =
-            resource_manager.create_buffer("staging buffer", size, MemoryLocation::CpuToGpu)?;
-
-        let mut mapped = upload_buffer
-            .allocation
-            .try_as_mapped_slab()
-            .context("Couldn't map allocation")?;
-
-        let mut offset = 0;
-        for pending in &self.pending {
-            let s = std::mem::size_of_val(pending.data) as u64;
-            let copy = presser::copy_from_slice_to_offset(pending.data, &mut mapped, offset)?;
-            executor.copy(
-                upload_buffer.handle,
-                pending.buffer,
-                s,
-                copy.copy_start_offset as u64,
-                0,
-            );
-            offset = copy.copy_end_offset;
-        }
-
-        // let is_coherent = upload_buffer
-        //     .allocation
-        //     .memory_properties()
-        //     .contains(vk::MemoryPropertyFlags::HOST_COHERENT);
-
-        // if !is_coherent {
-        //     // TODO: non coherent atom size alignment
-        //     unsafe {
-        //         resource_manager.device.flush_mapped_memory_ranges(&[
-        //             vk::MappedMemoryRange::default()
-        //                 .memory(upload_buffer.allocation.memory())
-        //                 .size(upload_buffer.allocation.size())
-        //                 .offset(upload_buffer.allocation.offset()),
-        //         ])?
-        //     };
-        // }
-
-        let value = executor.execute(wait, resource_manager)?;
-
-        Ok((value, resource_manager.buffers.insert(upload_buffer)))
-    }
-}
+// ---------------------------------------------------------------- executor
 
 struct Executor {
     command_pool: vk::CommandPool,
@@ -610,11 +470,6 @@ impl Executor {
                     .command_buffer_count(in_flight as u32)
                     .command_pool(command_pool),
             )?;
-            gpu.device.begin_command_buffer(
-                command_buffers[0],
-                &vk::CommandBufferBeginInfo::default()
-                    .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
-            )?;
             let timeline = gpu.device.create_semaphore(
                 &vk::SemaphoreCreateInfo::default().push_next(
                     &mut vk::SemaphoreTypeCreateInfo::default()
@@ -622,7 +477,7 @@ impl Executor {
                 ),
                 None,
             )?;
-            Ok(Self {
+            let executor = Self {
                 command_pool,
                 command_buffers,
                 device: gpu.device.clone(),
@@ -631,7 +486,9 @@ impl Executor {
                 values: vec![0; in_flight],
                 index: 0,
                 queue: gpu.queue,
-            })
+            };
+            executor.begin_current()?;
+            Ok(executor)
         }
     }
 
@@ -650,30 +507,78 @@ impl Executor {
         self.command_buffers[self.index]
     }
 
+    /// Timeline value the command buffer being recorded will signal.
     fn pending_value(&self) -> u64 {
         self.next_value + 1
     }
 
-    fn copy(&self, src: vk::Buffer, dst: vk::Buffer, size: u64, src_offset: u64, dst_offset: u64) {
+    /// Full memory barrier: everything recorded earlier on this queue is
+    /// finished and visible before anything recorded later. Deliberately blunt.
+    fn barrier(&self) {
+        let barrier = vk::MemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
+            .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE);
         unsafe {
-            self.device.cmd_copy_buffer(
+            self.device.cmd_pipeline_barrier(
                 self.cmd(),
-                src,
-                dst,
-                &[vk::BufferCopy::default()
-                    .size(size)
-                    .src_offset(src_offset)
-                    .dst_offset(dst_offset)],
+                vk::PipelineStageFlags::ALL_COMMANDS,
+                vk::PipelineStageFlags::ALL_COMMANDS,
+                vk::DependencyFlags::empty(),
+                &[barrier],
+                &[],
+                &[],
             );
         }
     }
 
+    /// Make earlier transfer writes visible to the CPU.
+    fn host_barrier(&self) {
+        let barrier = vk::MemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+            .dst_access_mask(vk::AccessFlags::HOST_READ);
+        unsafe {
+            self.device.cmd_pipeline_barrier(
+                self.cmd(),
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::HOST,
+                vk::DependencyFlags::empty(),
+                &[barrier],
+                &[],
+                &[],
+            );
+        }
+    }
+
+    fn copy(
+        &self,
+        resources: &mut ResourceManager,
+        src: BufferId,
+        dst: BufferId,
+        region: vk::BufferCopy,
+    ) -> Result<()> {
+        let value = self.pending_value();
+        let src = resources.use_buffer(src, value)?.handle;
+        let dst = resources.use_buffer(dst, value)?.handle;
+        unsafe {
+            self.device.cmd_copy_buffer(self.cmd(), src, dst, &[region]);
+        }
+        Ok(())
+    }
+
+    /// `buffers` must list every buffer the shader reaches by device address.
     fn dispatch<P: NoUninit>(
         &self,
-        pipeline: &Pipeline,
+        resources: &mut ResourceManager,
+        pipeline: PipelineId,
+        buffers: &[BufferId],
         constants: &P,
         group_count: UVec3,
     ) -> Result<()> {
+        let value = self.pending_value();
+        for &id in buffers {
+            resources.use_buffer(id, value)?;
+        }
+        let pipeline = resources.use_pipeline(pipeline, value)?;
         unsafe {
             self.device.cmd_bind_pipeline(
                 self.cmd(),
@@ -693,89 +598,56 @@ impl Executor {
         Ok(())
     }
 
-    fn execute(
-        &mut self,
-        wait: Option<u64>,
-        resource_manager: &mut ResourceManager,
-    ) -> Result<u64> {
-        self.execute_with_binary(wait, &[], &[], &[], resource_manager)
+    fn submit(&mut self, resources: &mut ResourceManager) -> Result<u64> {
+        self.submit_with_binary(&[], &[], &[], resources)
     }
 
-    /// Submit the current command buffer for presentation.
-    /// WSI boundary uses binary semaphores; timeline semaphore still paces in-flight command buffers.
-    fn submit_present(
+    /// WSI needs binary semaphores; the timeline still paces command buffers.
+    fn submit_with_binary(
         &mut self,
-        image_available: vk::Semaphore,
-        wait_stage: vk::PipelineStageFlags,
-        render_finished: vk::Semaphore,
-        resource_manager: &mut ResourceManager,
-    ) -> Result<u64> {
-        self.execute_with_binary(
-            None,
-            &[image_available],
-            &[wait_stage],
-            &[render_finished],
-            resource_manager,
-        )
-    }
-
-    fn execute_with_binary(
-        &mut self,
-        wait_timeline: Option<u64>,
-        wait_binary: &[vk::Semaphore],
+        wait: &[vk::Semaphore],
         wait_stages: &[vk::PipelineStageFlags],
-        signal_binary: &[vk::Semaphore],
-        resource_manager: &mut ResourceManager,
+        signal: &[vk::Semaphore],
+        resources: &mut ResourceManager,
     ) -> Result<u64> {
-        self.next_value += 1;
-        let value = self.next_value;
-        let mut wait_semaphores = Vec::new();
-        let mut wait_values = Vec::new();
-        let mut dst_stages = Vec::new();
-        if let Some(w) = wait_timeline {
-            wait_semaphores.push(self.timeline);
-            wait_values.push(w);
-            dst_stages.push(vk::PipelineStageFlags::ALL_COMMANDS);
-        }
-        for (&s, &stage) in wait_binary.iter().zip(wait_stages.iter()) {
-            wait_semaphores.push(s);
-            wait_values.push(0);
-            dst_stages.push(stage);
-        }
+        let value = self.pending_value();
+        let wait_values = vec![0; wait.len()];
         let mut signal_semaphores = vec![self.timeline];
+        signal_semaphores.extend_from_slice(signal);
         let mut signal_values = vec![value];
-        for &s in signal_binary {
-            signal_semaphores.push(s);
-            signal_values.push(0);
-        }
+        signal_values.resize(signal_semaphores.len(), 0);
 
         unsafe {
             self.device.end_command_buffer(self.cmd())?;
-            let cmd = self.cmd();
-            let command_buffers = [cmd];
+            let command_buffers = [self.cmd()];
             let mut timeline_info = vk::TimelineSemaphoreSubmitInfo::default()
                 .wait_semaphore_values(&wait_values)
                 .signal_semaphore_values(&signal_values);
             let submit = vk::SubmitInfo::default()
                 .command_buffers(&command_buffers)
-                .wait_semaphores(&wait_semaphores)
-                .wait_dst_stage_mask(&dst_stages)
+                .wait_semaphores(wait)
+                .wait_dst_stage_mask(wait_stages)
                 .signal_semaphores(&signal_semaphores)
                 .push_next(&mut timeline_info);
             self.device
                 .queue_submit(self.queue, &[submit], vk::Fence::null())?;
-            self.values[self.index] = value;
-            self.index = (self.index + 1) % self.command_buffers.len();
-            let new_value = self.values[self.index];
-            if new_value != 0 {
-                // Garbage collection is done right before waiting, when we know this slot's value is completed.
-                resource_manager.collect_garbage(new_value);
-                self.wait(new_value)?;
-            }
+        }
+
+        self.next_value = value;
+        self.values[self.index] = value;
+        self.index = (self.index + 1) % self.command_buffers.len();
+
+        // Wait for the slot to be free, then collect what that completed.
+        let completed = self.values[self.index];
+        if completed != 0 {
+            self.wait(completed)?;
+            resources.collect_garbage(completed);
+        }
+        unsafe {
             self.device
                 .reset_command_buffer(self.cmd(), vk::CommandBufferResetFlags::default())?;
-            self.begin_current()?;
         }
+        self.begin_current()?;
         Ok(value)
     }
 
@@ -801,6 +673,66 @@ impl Drop for Executor {
     }
 }
 
+// ---------------------------------------------------------------- transfers
+
+struct PendingUpload<'data> {
+    buffer: BufferId,
+    data: &'data [u8],
+}
+
+#[derive(Default)]
+struct Uploader<'data> {
+    pending: Vec<PendingUpload<'data>>,
+}
+
+impl<'data> Uploader<'data> {
+    fn add<T: bytemuck::Pod>(
+        &mut self,
+        resources: &mut ResourceManager,
+        name: &str,
+        data: &'data [T],
+    ) -> Result<BufferId> {
+        let data: &[u8] = bytemuck::cast_slice(data);
+        let buffer = resources.add_buffer(name, data.len() as u64, MemoryLocation::GpuOnly)?;
+        self.pending.push(PendingUpload { buffer, data });
+        Ok(buffer)
+    }
+
+    /// Record all pending copies. They run with the executor's next submit.
+    fn record(&mut self, resources: &mut ResourceManager, executor: &Executor) -> Result<()> {
+        if self.pending.is_empty() {
+            return Ok(());
+        }
+        let size = self.pending.iter().map(|p| p.data.len() as u64).sum();
+        // CpuToGpu memory from gpu-allocator is host coherent: no flush needed.
+        let staging = resources.add_buffer("staging", size, MemoryLocation::CpuToGpu)?;
+
+        let mut offset = 0;
+        for pending in self.pending.drain(..) {
+            let slab = &mut resources
+                .buffers
+                .get_mut(staging)
+                .context("Invalid staging buffer")?
+                .allocation;
+            let mut mapped = slab.try_as_mapped_slab().context("Couldn't map staging")?;
+            let copy = presser::copy_from_slice_to_offset(pending.data, &mut mapped, offset)?;
+            executor.copy(
+                resources,
+                staging,
+                pending.buffer,
+                vk::BufferCopy::default()
+                    .src_offset(copy.copy_start_offset as u64)
+                    .size(pending.data.len() as u64),
+            )?;
+            offset = copy.copy_end_offset;
+        }
+
+        // Safe before submit: it is kept until the pending value completes.
+        resources.remove_buffer(staging);
+        Ok(())
+    }
+}
+
 struct Downloads {
     buffer: BufferId,
     ranges: HashMap<BufferId, (usize, usize)>,
@@ -809,16 +741,21 @@ struct Downloads {
 impl Downloads {
     fn get<'a, T: bytemuck::AnyBitPattern>(
         &self,
-        resource_manager: &'a ResourceManager,
+        resources: &'a ResourceManager,
         id: BufferId,
     ) -> Result<&'a [T]> {
-        let buffer = resource_manager.get_buffer(self.buffer)?;
-        let mapped = buffer
+        let mapped = resources
+            .buffer(self.buffer)?
             .allocation
             .mapped_slice()
             .context("Couldn't map download buffer")?;
-        let (offset, size) = *self.ranges.get(&id).context("Invalid Buffer ID")?;
-        Ok(bytemuck::cast_slice(&mapped[offset..][..size]))
+        let (offset, size) = *self.ranges.get(&id).context("Invalid buffer ID")?;
+        bytemuck::try_cast_slice(&mapped[offset..][..size])
+            .map_err(|e| anyhow!("Bad download cast: {e:?}"))
+    }
+
+    fn release(self, resources: &mut ResourceManager) {
+        resources.remove_buffer(self.buffer);
     }
 }
 
@@ -828,89 +765,43 @@ struct Downloader {
 }
 
 impl Downloader {
-    fn new() -> Self {
-        Self::default()
-    }
-
     fn add(&mut self, id: BufferId) {
         self.pending.push(id);
     }
 
+    /// Submits and blocks until the data is readable.
     fn download(
         &mut self,
-        resource_manager: &mut ResourceManager,
+        resources: &mut ResourceManager,
         executor: &mut Executor,
-        wait: Option<u64>,
     ) -> Result<Downloads> {
-        let ids = std::mem::take(&mut self.pending);
-        let buffers = resource_manager
-            .get_buffers(ids.iter())
-            .map(|b| b.map(|b| (b.handle, b.size)))
-            .collect::<Result<Vec<(vk::Buffer, u64), _>>>()?;
-        let total_size = buffers.iter().map(|(b, s)| *s).sum();
-        let download_buffer = resource_manager.create_buffer(
-            "download buffer",
-            total_size,
-            MemoryLocation::GpuToCpu,
-        )?;
-
-        let mut offset = 0;
         let mut ranges = HashMap::new();
-
-        for ((buffer, size), id) in buffers.iter().copied().zip(ids.iter().copied()) {
-            executor.copy(buffer, download_buffer.handle, size, 0, offset);
-            ranges.insert(id, (offset as usize, size as usize));
-            offset += size;
+        let mut copies = Vec::new();
+        let mut total = 0u64;
+        for id in self.pending.drain(..) {
+            let size = resources.buffer(id)?.size;
+            ranges.insert(id, (total as usize, size as usize));
+            copies.push((id, total, size));
+            total = (total + size).next_multiple_of(16);
         }
 
-        // Mark source buffers as used by this submission.
-        let submit = executor.pending_value();
-        for &id in &ids {
-            resource_manager.mark_buffer_used(id, submit);
+        // GpuToCpu memory from gpu-allocator is host coherent: no invalidate.
+        let buffer = resources.add_buffer("download", total.max(16), MemoryLocation::GpuToCpu)?;
+
+        executor.barrier();
+        for (id, offset, size) in copies {
+            let region = vk::BufferCopy::default().dst_offset(offset).size(size);
+            executor.copy(resources, id, buffer, region)?;
         }
-        let download_id = resource_manager.buffers.insert(download_buffer);
-        resource_manager.mark_buffer_used(download_id, submit);
-        let value = executor.execute(wait, resource_manager)?;
+        executor.host_barrier();
+        let value = executor.submit(resources)?;
         executor.wait(value)?;
 
-        let is_coherent = resource_manager
-            .get_buffer(download_id)?
-            .allocation
-            .memory_properties()
-            .contains(vk::MemoryPropertyFlags::HOST_COHERENT);
-
-        if !is_coherent {
-            // TODO: non coherent atom size alignment
-            let buffer = resource_manager.get_buffer(download_id)?;
-            unsafe {
-                resource_manager.device.invalidate_mapped_memory_ranges(&[
-                    vk::MappedMemoryRange::default()
-                        .memory(buffer.allocation.memory())
-                        .size(buffer.allocation.size())
-                        .offset(buffer.allocation.offset()),
-                ])?
-            };
-        }
-
-        Ok(Downloads {
-            buffer: download_id,
-            ranges,
-        })
+        Ok(Downloads { buffer, ranges })
     }
 }
 
-#[repr(C)]
-#[derive(Clone, Copy, bytemuck::NoUninit)]
-struct PushConstants {
-    input: vk::DeviceAddress,
-    out: vk::DeviceAddress,
-    width: u32,
-    height: u32,
-    axis: i32,
-    _padding: u32,
-}
-
-const FRAMES_IN_FLIGHT: usize = 2;
+// ---------------------------------------------------------------- presentation
 
 struct PresentContext {
     surface: vk::SurfaceKHR,
@@ -945,7 +836,6 @@ struct Swapchain {
     handle: vk::SwapchainKHR,
     images: Vec<vk::Image>,
     render_finished: Vec<vk::Semaphore>,
-    format: vk::Format,
     extent: vk::Extent2D,
 }
 
@@ -967,17 +857,12 @@ impl Swapchain {
                 .surface_loader
                 .get_physical_device_surface_present_modes(gpu.physical_device, present.surface)?;
 
-            let format = formats
+            let preferred = [vk::Format::R8G8B8A8_UNORM, vk::Format::B8G8R8A8_UNORM];
+            let format = preferred
                 .iter()
-                .copied()
-                .find(|f| {
-                    f.format == vk::Format::R8G8B8A8_UNORM
-                        && f.color_space == vk::ColorSpaceKHR::SRGB_NONLINEAR
-                })
-                .or_else(|| {
+                .find_map(|&wanted| {
                     formats.iter().copied().find(|f| {
-                        f.format == vk::Format::B8G8R8A8_UNORM
-                            && f.color_space == vk::ColorSpaceKHR::SRGB_NONLINEAR
+                        f.format == wanted && f.color_space == vk::ColorSpaceKHR::SRGB_NONLINEAR
                     })
                 })
                 .or_else(|| formats.first().copied())
@@ -1003,11 +888,10 @@ impl Swapchain {
                 }
             };
 
-            let min_images = if caps.max_image_count > 0 {
-                (caps.min_image_count + 1).min(caps.max_image_count)
-            } else {
-                caps.min_image_count + 1
-            };
+            let mut min_images = caps.min_image_count + 1;
+            if caps.max_image_count > 0 {
+                min_images = min_images.min(caps.max_image_count);
+            }
 
             let handle = present.swapchain_loader.create_swapchain(
                 &vk::SwapchainCreateInfoKHR::default()
@@ -1041,7 +925,6 @@ impl Swapchain {
                 handle,
                 images,
                 render_finished,
-                format: format.format,
                 extent,
             })
         }
@@ -1058,6 +941,7 @@ impl Swapchain {
         }
     }
 }
+
 struct FrameSync {
     image_available: Vec<vk::Semaphore>,
     frame: usize,
@@ -1065,17 +949,13 @@ struct FrameSync {
 
 impl FrameSync {
     fn new(device: &ash::Device, count: usize) -> Result<Self> {
-        unsafe {
-            let mut image_available = Vec::with_capacity(count);
-            for _ in 0..count {
-                image_available
-                    .push(device.create_semaphore(&vk::SemaphoreCreateInfo::default(), None)?);
-            }
-            Ok(Self {
-                image_available,
-                frame: 0,
-            })
-        }
+        let image_available = (0..count)
+            .map(|_| unsafe { device.create_semaphore(&vk::SemaphoreCreateInfo::default(), None) })
+            .collect::<Result<_, _>>()?;
+        Ok(Self {
+            image_available,
+            frame: 0,
+        })
     }
 
     fn destroy(&mut self, device: &ash::Device) {
@@ -1087,257 +967,210 @@ impl FrameSync {
     }
 }
 
+// ---------------------------------------------------------------- renderer
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::NoUninit)]
+struct PushConstants {
+    input: vk::DeviceAddress,
+    out: vk::DeviceAddress,
+    width: u32,
+    height: u32,
+    axis: i32,
+    _padding: u32,
+}
+
+// Field order is drop order: `gpu` outlives Vulkan objects, `window` goes last.
 struct Renderer {
-    window: Arc<Window>,
     resource_manager: ResourceManager,
     executor: Executor,
     swapchain: Swapchain,
     sync: FrameSync,
-    result_buffer: BufferId,
-    result_ptr: vk::DeviceAddress,
-    scratch_buffer: BufferId,
-    scratch_ptr: vk::DeviceAddress,
-    pipeline: PipelineId,
     source_image: ImageId,
     image_width: u32,
     image_height: u32,
     present: PresentContext,
     gpu: GpuCore,
+    window: Arc<Window>,
 }
 
 impl Renderer {
     fn new(window: Arc<Window>) -> Result<Self> {
         let (gpu, surface, surface_loader) = GpuCore::new_windowed(&window)?;
         let present = PresentContext::new(&gpu, surface, surface_loader);
-        let mut resource_manager = ResourceManager::new(&gpu)?;
+        let mut resources = ResourceManager::new(&gpu)?;
         let mut executor = Executor::new(&gpu, FRAMES_IN_FLIGHT)?;
 
         let image =
             image::load_from_memory(include_bytes!("../assets/The_Great_Wave_off_Kanagawa.jpg"))?
                 .to_rgba8();
-        let (image_width, image_height) = image.dimensions();
+        let (width, height) = image.dimensions();
 
-        let mut uploader = Uploader::new();
-        let (result_ptr, result_buffer) =
-            uploader.add(&mut resource_manager, "image", image.as_raw())?;
-        let (scratch_ptr, scratch_buffer) = resource_manager.add_buffer(
+        let mut uploader = Uploader::default();
+        let result = uploader.add(&mut resources, "image", image.as_raw())?;
+        let scratch = resources.add_buffer(
             "scratch",
-            (image_width * image_height * 4).into(),
+            u64::from(width) * u64::from(height) * 4,
             MemoryLocation::GpuOnly,
         )?;
-        let (upload, _upload_buffer) =
-            uploader.upload(&mut resource_manager, &mut executor, None)?;
-        drop(image);
-
-        let pipeline = resource_manager
-            .add_pipeline::<PushConstants>(include_bytes!("../shaders/shader.spv"))?;
-
-        executor.dispatch(
-            resource_manager.get_pipeline(pipeline),
-            &PushConstants {
-                input: result_ptr,
-                out: scratch_ptr,
-                width: image_width,
-                height: image_height,
-                axis: -1,
-                _padding: 0,
-            },
-            UVec3::new(image_width.div_ceil(16), image_height.div_ceil(16), 1),
-        )?;
-        resource_manager.mark_buffer_used(result_buffer, upload);
-        resource_manager.mark_buffer_used(scratch_buffer, upload);
-        resource_manager.mark_pipeline_used(pipeline, upload);
-        let horizontal_blur = executor.execute(Some(upload), &mut resource_manager)?;
-
-        executor.dispatch(
-            resource_manager.get_pipeline(pipeline),
-            &PushConstants {
-                input: scratch_ptr,
-                out: result_ptr,
-                width: image_width,
-                height: image_height,
-                axis: 1,
-                _padding: 0,
-            },
-            UVec3::new(image_width.div_ceil(16), image_height.div_ceil(16), 1),
-        )?;
-        resource_manager.mark_buffer_used(result_buffer, horizontal_blur);
-        resource_manager.mark_buffer_used(scratch_buffer, horizontal_blur);
-        resource_manager.mark_pipeline_used(pipeline, horizontal_blur);
-        let vertical_blur = executor.execute(Some(horizontal_blur), &mut resource_manager)?;
-
-        let source_image = resource_manager.add_image(
+        let pipeline =
+            resources.add_pipeline::<PushConstants>(include_bytes!("../shaders/shader.spv"))?;
+        let source_image = resources.add_image(
             "source image",
-            image_width,
-            image_height,
+            width,
+            height,
             vk::Format::R8G8B8A8_UNORM,
             vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC,
         )?;
-        Self::record_upload_to_image(
+
+        // One command buffer: upload, blur twice, copy into the image.
+        uploader.record(&mut resources, &executor)?;
+
+        let groups = UVec3::new(width.div_ceil(16), height.div_ceil(16), 1);
+        let result_ptr = resources.buffer(result)?.address;
+        let scratch_ptr = resources.buffer(scratch)?.address;
+        for (input, out, axis) in [(result_ptr, scratch_ptr, -1), (scratch_ptr, result_ptr, 1)] {
+            executor.barrier();
+            executor.dispatch(
+                &mut resources,
+                pipeline,
+                &[result, scratch],
+                &PushConstants {
+                    input,
+                    out,
+                    width,
+                    height,
+                    axis,
+                    _padding: 0,
+                },
+                groups,
+            )?;
+        }
+
+        executor.barrier();
+        Self::record_buffer_to_image(
             &gpu,
             &executor,
-            &resource_manager,
-            result_buffer,
+            &mut resources,
+            result,
             source_image,
-            image_width,
-            image_height,
+            vk::Extent3D {
+                width,
+                height,
+                depth: 1,
+            },
         )?;
-        resource_manager.mark_buffer_used(result_buffer, vertical_blur);
-        resource_manager.mark_image_used(source_image, vertical_blur);
-        let upload_done = executor.execute(Some(vertical_blur), &mut resource_manager)?;
-        executor.wait(upload_done)?;
+
+        // Temporaries are released once this submission completes.
+        resources.remove_buffer(scratch);
+        resources.remove_buffer(result);
+        resources.remove_pipeline(pipeline);
+        let done = executor.submit(&mut resources)?;
+        executor.wait(done)?;
+        resources.collect_garbage(done);
 
         let swapchain = Swapchain::new(&gpu, &present, &window, vk::SwapchainKHR::null())?;
         let sync = FrameSync::new(&gpu.device, FRAMES_IN_FLIGHT)?;
 
         Ok(Self {
-            window,
-            resource_manager,
+            resource_manager: resources,
             executor,
             swapchain,
             sync,
-            result_buffer,
-            result_ptr,
-            scratch_buffer,
-            scratch_ptr,
-            pipeline,
             source_image,
-            image_width,
-            image_height,
+            image_width: width,
+            image_height: height,
             present,
             gpu,
+            window,
         })
     }
 
     fn recreate_swapchain(&mut self) -> Result<()> {
-        unsafe {
-            self.gpu.device.device_wait_idle()?;
-        }
         let size = self.window.inner_size();
         if size.width == 0 || size.height == 0 {
             return Ok(());
         }
-        let old_handle = self.swapchain.handle;
-        let new_swapchain = Swapchain::new(&self.gpu, &self.present, &self.window, old_handle)?;
         unsafe {
-            for &s in &self.swapchain.render_finished {
-                self.gpu.device.destroy_semaphore(s, None);
-            }
-            self.present
-                .swapchain_loader
-                .destroy_swapchain(old_handle, None);
+            self.gpu.device.device_wait_idle()?;
         }
-        self.swapchain = new_swapchain;
+        let new = Swapchain::new(
+            &self.gpu,
+            &self.present,
+            &self.window,
+            self.swapchain.handle,
+        )?;
+        let mut old = std::mem::replace(&mut self.swapchain, new);
+        unsafe { old.destroy(&self.gpu, &self.present) };
         Ok(())
     }
 
-    fn record_upload_to_image(
+    fn record_buffer_to_image(
         gpu: &GpuCore,
         executor: &Executor,
-        resource_manager: &ResourceManager,
-        buffer_id: BufferId,
-        image_id: ImageId,
-        width: u32,
-        height: u32,
+        resources: &mut ResourceManager,
+        buffer: BufferId,
+        image: ImageId,
+        extent: vk::Extent3D,
     ) -> Result<()> {
         let cmd = executor.cmd();
-        let buffer = resource_manager.get_buffer(buffer_id)?;
-        let image = resource_manager.get_image(image_id)?;
-        let subresource = vk::ImageSubresourceRange {
-            aspect_mask: vk::ImageAspectFlags::COLOR,
-            base_mip_level: 0,
-            level_count: 1,
-            base_array_layer: 0,
-            layer_count: 1,
-        };
+        let value = executor.pending_value();
+        let buffer = resources.use_buffer(buffer, value)?.handle;
+        let image = resources.use_image(image, value)?.handle;
+
+        Self::transition(
+            &gpu.device,
+            cmd,
+            image,
+            vk::ImageLayout::UNDEFINED,
+            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+            (vk::AccessFlags::empty(), vk::AccessFlags::TRANSFER_WRITE),
+        );
+        let region = vk::BufferImageCopy::default()
+            .image_subresource(COLOR_LAYERS)
+            .image_extent(extent);
         unsafe {
-            let to_transfer = vk::ImageMemoryBarrier::default()
-                .src_access_mask(vk::AccessFlags::empty())
-                .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)
-                .old_layout(vk::ImageLayout::UNDEFINED)
-                .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
-                .image(image.handle)
-                .subresource_range(subresource);
-            gpu.device.cmd_pipeline_barrier(
-                cmd,
-                vk::PipelineStageFlags::TOP_OF_PIPE,
-                vk::PipelineStageFlags::TRANSFER,
-                vk::DependencyFlags::empty(),
-                &[],
-                &[],
-                &[to_transfer],
-            );
-            let region = vk::BufferImageCopy::default()
-                .image_subresource(vk::ImageSubresourceLayers {
-                    aspect_mask: vk::ImageAspectFlags::COLOR,
-                    mip_level: 0,
-                    base_array_layer: 0,
-                    layer_count: 1,
-                })
-                .image_extent(vk::Extent3D {
-                    width,
-                    height,
-                    depth: 1,
-                });
             gpu.device.cmd_copy_buffer_to_image(
                 cmd,
-                buffer.handle,
-                image.handle,
+                buffer,
+                image,
                 vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                 &[region],
             );
-            let to_src = vk::ImageMemoryBarrier::default()
-                .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
-                .dst_access_mask(vk::AccessFlags::TRANSFER_READ)
-                .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
-                .new_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
-                .image(image.handle)
-                .subresource_range(subresource);
-            gpu.device.cmd_pipeline_barrier(
-                cmd,
-                vk::PipelineStageFlags::TRANSFER,
-                vk::PipelineStageFlags::TRANSFER,
-                vk::DependencyFlags::empty(),
-                &[],
-                &[],
-                &[to_src],
-            );
         }
+        Self::transition(
+            &gpu.device,
+            cmd,
+            image,
+            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+            (
+                vk::AccessFlags::TRANSFER_WRITE,
+                vk::AccessFlags::TRANSFER_READ,
+            ),
+        );
         Ok(())
     }
 
-    fn record_present(&self, image_index: u32) -> Result<()> {
-        let cmd = self.executor.cmd();
-        let device = &self.gpu.device;
-        let image = self.swapchain.images[image_index as usize];
-        let extent = self.swapchain.extent;
-
-        let img_w = self.image_width as f32;
-        let img_h = self.image_height as f32;
-        let win_w = extent.width.max(1) as f32;
-        let win_h = extent.height.max(1) as f32;
-        let scale = (win_w / img_w).min(win_h / img_h);
-        let dst_w = (img_w * scale).round().max(1.0) as u32;
-        let dst_h = (img_h * scale).round().max(1.0) as u32;
-        let off_x = ((extent.width.saturating_sub(dst_w)) / 2) as i32;
-        let off_y = ((extent.height.saturating_sub(dst_h)) / 2) as i32;
-
-        let subresource = vk::ImageSubresourceRange {
-            aspect_mask: vk::ImageAspectFlags::COLOR,
-            base_mip_level: 0,
-            level_count: 1,
-            base_array_layer: 0,
-            layer_count: 1,
-        };
-
+    /// Image layout transition within the transfer stage.
+    fn transition(
+        device: &ash::Device,
+        cmd: vk::CommandBuffer,
+        image: vk::Image,
+        old: vk::ImageLayout,
+        new: vk::ImageLayout,
+        (src_access, dst_access): (vk::AccessFlags, vk::AccessFlags),
+    ) {
+        let barrier = vk::ImageMemoryBarrier::default()
+            .src_access_mask(src_access)
+            .dst_access_mask(dst_access)
+            .old_layout(old)
+            .new_layout(new)
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .image(image)
+            .subresource_range(COLOR_RANGE);
         unsafe {
-            let to_transfer = vk::ImageMemoryBarrier::default()
-                .src_access_mask(vk::AccessFlags::empty())
-                .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)
-                .old_layout(vk::ImageLayout::UNDEFINED)
-                .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
-                .image(image)
-                .subresource_range(subresource);
             device.cmd_pipeline_barrier(
                 cmd,
                 vk::PipelineStageFlags::TRANSFER,
@@ -1345,98 +1178,96 @@ impl Renderer {
                 vk::DependencyFlags::empty(),
                 &[],
                 &[],
-                &[to_transfer],
+                &[barrier],
             );
+        }
+    }
 
-            // Clear to black (letterbox bars) then blit scaled image.
+    fn record_present(&mut self, image_index: u32) -> Result<()> {
+        let cmd = self.executor.cmd();
+        let value = self.executor.pending_value();
+        let source = self
+            .resource_manager
+            .use_image(self.source_image, value)?
+            .handle;
+        let device = &self.gpu.device;
+        let target = self.swapchain.images[image_index as usize];
+        let extent = self.swapchain.extent;
+
+        // Letterbox: scale to fit, centred.
+        let (img_w, img_h) = (self.image_width as f32, self.image_height as f32);
+        let scale = (extent.width as f32 / img_w).min(extent.height as f32 / img_h);
+        let dst_w = ((img_w * scale).round() as u32).clamp(1, extent.width);
+        let dst_h = ((img_h * scale).round() as u32).clamp(1, extent.height);
+        let off_x = ((extent.width - dst_w) / 2) as i32;
+        let off_y = ((extent.height - dst_h) / 2) as i32;
+
+        Self::transition(
+            device,
+            cmd,
+            target,
+            vk::ImageLayout::UNDEFINED,
+            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+            (vk::AccessFlags::empty(), vk::AccessFlags::TRANSFER_WRITE),
+        );
+
+        unsafe {
             device.cmd_clear_color_image(
                 cmd,
-                image,
+                target,
                 vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                 &vk::ClearColorValue {
                     float32: [0.0, 0.0, 0.0, 1.0],
                 },
-                &[subresource],
+                &[COLOR_RANGE],
             );
+        }
+        // Order the clear before the blit.
+        self.executor.barrier();
 
-            let clear_to_blit = vk::ImageMemoryBarrier::default()
-                .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
-                .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)
-                .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
-                .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
-                .image(image)
-                .subresource_range(subresource);
-            device.cmd_pipeline_barrier(
-                cmd,
-                vk::PipelineStageFlags::TRANSFER,
-                vk::PipelineStageFlags::TRANSFER,
-                vk::DependencyFlags::empty(),
-                &[],
-                &[],
-                &[clear_to_blit],
-            );
-
-            let blit = vk::ImageBlit::default()
-                .src_subresource(vk::ImageSubresourceLayers {
-                    aspect_mask: vk::ImageAspectFlags::COLOR,
-                    mip_level: 0,
-                    base_array_layer: 0,
-                    layer_count: 1,
-                })
-                .src_offsets([
-                    vk::Offset3D { x: 0, y: 0, z: 0 },
-                    vk::Offset3D {
-                        x: self.image_width as i32,
-                        y: self.image_height as i32,
-                        z: 1,
-                    },
-                ])
-                .dst_subresource(vk::ImageSubresourceLayers {
-                    aspect_mask: vk::ImageAspectFlags::COLOR,
-                    mip_level: 0,
-                    base_array_layer: 0,
-                    layer_count: 1,
-                })
-                .dst_offsets([
-                    vk::Offset3D {
-                        x: off_x,
-                        y: off_y,
-                        z: 0,
-                    },
-                    vk::Offset3D {
-                        x: off_x + dst_w as i32,
-                        y: off_y + dst_h as i32,
-                        z: 1,
-                    },
-                ]);
-            let source_image = self.resource_manager.get_image(self.source_image)?;
+        let blit = vk::ImageBlit::default()
+            .src_subresource(COLOR_LAYERS)
+            .src_offsets([
+                vk::Offset3D::default(),
+                vk::Offset3D {
+                    x: self.image_width as i32,
+                    y: self.image_height as i32,
+                    z: 1,
+                },
+            ])
+            .dst_subresource(COLOR_LAYERS)
+            .dst_offsets([
+                vk::Offset3D {
+                    x: off_x,
+                    y: off_y,
+                    z: 0,
+                },
+                vk::Offset3D {
+                    x: off_x + dst_w as i32,
+                    y: off_y + dst_h as i32,
+                    z: 1,
+                },
+            ]);
+        unsafe {
             device.cmd_blit_image(
                 cmd,
-                source_image.handle,
+                source,
                 vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                image,
+                target,
                 vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                 &[blit],
                 vk::Filter::LINEAR,
             );
-
-            let to_present = vk::ImageMemoryBarrier::default()
-                .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
-                .dst_access_mask(vk::AccessFlags::empty())
-                .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
-                .new_layout(vk::ImageLayout::PRESENT_SRC_KHR)
-                .image(image)
-                .subresource_range(subresource);
-            device.cmd_pipeline_barrier(
-                cmd,
-                vk::PipelineStageFlags::TRANSFER,
-                vk::PipelineStageFlags::BOTTOM_OF_PIPE,
-                vk::DependencyFlags::empty(),
-                &[],
-                &[],
-                &[to_present],
-            );
         }
+
+        Self::transition(
+            device,
+            cmd,
+            target,
+            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+            vk::ImageLayout::PRESENT_SRC_KHR,
+            (vk::AccessFlags::TRANSFER_WRITE, vk::AccessFlags::empty()),
+        );
         Ok(())
     }
 
@@ -1446,9 +1277,7 @@ impl Renderer {
             return Ok(());
         }
 
-        let frame = self.sync.frame % FRAMES_IN_FLIGHT;
-        let image_available = self.sync.image_available[frame];
-
+        let image_available = self.sync.image_available[self.sync.frame];
         let acquire = unsafe {
             self.present.swapchain_loader.acquire_next_image(
                 self.swapchain.handle,
@@ -1459,26 +1288,21 @@ impl Renderer {
         };
         let (image_index, suboptimal) = match acquire {
             Ok(v) => v,
-            Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
-                self.recreate_swapchain()?;
-                return Ok(());
-            }
+            Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => return self.recreate_swapchain(),
             Err(e) => return Err(e.into()),
         };
         let render_finished = self.swapchain.render_finished[image_index as usize];
 
         self.record_present(image_index)?;
-        let submit_value = self.executor.pending_value();
-        self.resource_manager
-            .mark_image_used(self.source_image, submit_value);
-        self.executor.submit_present(
-            image_available,
-            vk::PipelineStageFlags::TRANSFER,
-            render_finished,
+        self.executor.submit_with_binary(
+            &[image_available],
+            &[vk::PipelineStageFlags::TRANSFER],
+            &[render_finished],
             &mut self.resource_manager,
         )?;
+        self.sync.frame = (self.sync.frame + 1) % FRAMES_IN_FLIGHT;
 
-        let present = unsafe {
+        let presented = unsafe {
             self.present.swapchain_loader.queue_present(
                 self.gpu.queue,
                 &vk::PresentInfoKHR::default()
@@ -1487,23 +1311,11 @@ impl Renderer {
                     .image_indices(&[image_index]),
             )
         };
-        match present {
-            Ok(false) if !suboptimal => {}
-            Ok(true) | Ok(false) | Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
-                if suboptimal
-                    || matches!(present, Ok(true) | Err(vk::Result::ERROR_OUT_OF_DATE_KHR))
-                {
-                    self.recreate_swapchain()?;
-                }
-            }
-            Err(vk::Result::SUBOPTIMAL_KHR) => {
-                self.recreate_swapchain()?;
-            }
-            Err(e) => return Err(e.into()),
+        match presented {
+            Ok(false) if !suboptimal => Ok(()),
+            Ok(_) | Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => self.recreate_swapchain(),
+            Err(e) => Err(e.into()),
         }
-
-        self.sync.frame = self.sync.frame.wrapping_add(1);
-        Ok(())
     }
 }
 
@@ -1516,11 +1328,11 @@ impl Drop for Renderer {
         unsafe {
             self.swapchain.destroy(&self.gpu, &self.present);
         }
-        // Remaining Vulkan objects are destroyed by field Drop impls:
-        // resource_manager (images/buffers/pipelines/allocations), executor (pool+timeline),
-        // present (surface), then gpu (device/instance). gpu is declared last in Renderer.
+        // The rest is destroyed by field Drop impls, in declaration order.
     }
 }
+
+// ---------------------------------------------------------------- app
 
 #[derive(Default)]
 struct App {
